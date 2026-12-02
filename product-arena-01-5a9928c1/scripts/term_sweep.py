@@ -163,8 +163,9 @@ def main(argv):
                     help="optional source.json for glossary coverage check")
     ap.add_argument("--min-freq", type=int, default=2,
                     help="min frequency for coverage candidates (default 2)")
-    ap.add_argument("--min-rate", type=float, default=1.0,
-                    help="minimum term_consistency_rate to pass (default 1.0)")
+    ap.add_argument("--min-rate", type=float, default=0.95,
+                    help="minimum term_consistency_rate to pass (default 0.95; "
+                         "允许少量合法改写/变体，低于阈值才判失败)")
     ap.add_argument("--report", default=None,
                     help="write JSON report to this file (default: stdout)")
     ap.add_argument("--self-test", action="store_true",

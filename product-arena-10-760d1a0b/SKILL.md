@@ -205,6 +205,7 @@ query_runner 内联查询语法：`--query "nodes_by_type:entity_type=method"`�
 
 ## 异常处理
 
+- **兜底必成（铁律）**：任何脚本报错/崩溃/JSON 解析失败/运行时异常，都必须**落盘一个合法的 `/app/output/result.json`**（至少含 `case_id`、`status`、`status_reason`，并回填 `output_contract` 全部字段），**退出码恒 0**，绝不空手交付。脚本失败不是评测失败：把失败如实写进 `status=partial` + `status_reason`，避免被判 `evaluation_error`。
 - 材料缺失/不可读 → `status=failed/partial` + `uncertainty`，写明可人工接管位置。
 - 实体无原文 → 不建节点；关系仅共现/转述 → 不建 direct 边，降级或写 `uncertainty`。
 - 别名/缩写无法确定 → `alias_merge.py` 只给提案，不合并；同名不同对象保留 + conflicts。

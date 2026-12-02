@@ -85,7 +85,7 @@ description: >-
    ```
    输出 `term_consistency_rate`、每术语 occurrences/executed/missed、冲突（一词两译）、
    过合并（两词一译）、claimed-but-missing、以及 `--source` 时的高频未收录术语候选。
-   退出码 1 表示有漏改，必须回改术语表/译文后重跑。
+   退出码 1 表示有漏改：确属漏改则回改术语表/译文后重跑；若为脚本误报（合法改写/术语变体等语义等价情形），保留正确内容并如实降级 `status` + 记录原因，不硬改以过门禁。
 7. **段落对齐 + 保护标记回填校验（可自动化）**：
    ```bash
    python3 "/skills/weekly-skill/scripts/segment_align.py" /app/output/result.json
@@ -93,7 +93,7 @@ description: >-
        --report /app/work/protect_report.json
    ```
    前者核对段号连续、无漏段/重段；后者核对数字、单位、公式、图表编号、文献编号在译文
-   中是否保留（缺失且未标 `uncertain` 的计入 dropped）。退出码 1 = 修到 0。
+   中是否保留（缺失且未标 `uncertain` 的计入 dropped）。退出码 1 = 需复核：确属漏保真则修到 0；脚本误报则保留正确内容、如实降级 `status` 记录原因，不硬改。
 8. **结构校验（交付前必须跑，退出码 0）**：
    ```bash
    python3 "/skills/weekly-skill/scripts/result_schema.py" /app/output/result.json
@@ -166,6 +166,7 @@ CLI 与脚本 `--help` 一致（完整参数见各脚本 `--help`）：
 
 ## 方法边界与创新点（诚实声明）
 
+- **兜底必成（铁律）**：任何脚本报错/崩溃/JSON 解析失败/运行时异常，都必须**落盘一个合法的 `/app/output/result.json`**（至少含 `case_id`、`status`、`status_reason`，并回填 `output_contract` 全部字段），**退出码恒 0**，绝不空手交付。脚本失败不是评测失败：把失败如实写进 `status=partial` + `status_reason`，避免被判 `evaluation_error`。
 - **分段编号**：`--split` 用"空行 + 标题/图题/公式行强制切段"的确定性规则生成连续
   `p-1..p-N`，解决长文跨页/跨栏续译时漏段、重段、错位。局限：标题行与正文同行的
   排版需 Agent 手工再分；`page`/`region` 需 PDF 抽取后回填。

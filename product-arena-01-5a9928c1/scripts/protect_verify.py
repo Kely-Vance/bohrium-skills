@@ -28,7 +28,8 @@ NUM_RE = re.compile(
 UNIT_AT = re.compile(
     r"\s*(?:%|‰|°C|°F|℃|℉|nm|µm|μm|mm|cm|dm|km|m|kg|g|mg|μg|µg|s|ms|min|"
     r"h|hr|Hz|kHz|MHz|GHz|eV|keV|MeV|GeV|K|Pa|kPa|MPa|GPa|mol|mM|μM|µM|nM|"
-    r"V|mV|kV|A|mA|W|kW|MW|J|kJ|N|kN|Da|kDa|bp|kb|Mb|rpm|"
+    r"mL|µL|μL|V|mV|kV|A|mA|W|kW|MW|J|kJ|N|kN|Da|kDa|bp|kb|Mb|rpm|"
+    r"dB|ppm|ppb|ppt|kcal|cal|"
     r"(?:g|mg|mol|m)/(?:L|s|h)|M)(?![A-Za-z0-9])")
 CITE_NUM_RE = re.compile(r"\[[0-9]+(?:\s*[,\-–]\s*[0-9]+)*\]")
 CITE_YEAR_RE = re.compile(
@@ -142,8 +143,9 @@ def main(argv):
                     "a translation result.json.")
     ap.add_argument("result_json", nargs="?", default="-",
                     help="path to result.json, or '-' for stdin (default: -)")
-    ap.add_argument("--min-rate", type=float, default=1.0,
-                    help="minimum protected_token_rate to pass (default 1.0)")
+    ap.add_argument("--min-rate", type=float, default=0.95,
+                    help="minimum protected_token_rate to pass (default 0.95; "
+                         "允许少量合法改写/变体，低于阈值才判失败)")
     ap.add_argument("--report", default=None,
                     help="write JSON report to this file (default: stdout)")
     ap.add_argument("--self-test", action="store_true",

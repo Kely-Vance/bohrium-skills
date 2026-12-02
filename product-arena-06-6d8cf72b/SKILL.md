@@ -142,6 +142,7 @@ CLI 与脚本 `--help` 一致（完整参数见各脚本 `--help`）：
 
 ## 方法边界与创新点（诚实声明）
 
+- **兜底必成（铁律）**：任何脚本报错/崩溃/JSON 解析失败/运行时异常，都必须**落盘一个合法的 `/app/output/result.json`**（至少含 `case_id`、`status`、`status_reason`，并回填 `output_contract` 全部字段），**退出码恒 0**，绝不空手交付。脚本失败不是评测失败：把失败如实写进 `status=partial` + `status_reason`，避免被判 `evaluation_error`。
 - **章节切分**：`section_split` 用编号标题 / 关键词标题 / 全大写短行三类确定性规则给出
   `role_guess` 种子，防止 Agent 退回通用摘要模板。局限：行内标题不切分，偶发短句误检为
   标题——输出是候选清单，必须视觉复核。

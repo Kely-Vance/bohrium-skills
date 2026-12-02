@@ -30,7 +30,7 @@ import re
 import sys
 import unicodedata
 
-DEFAULT_THRESHOLD = 0.7
+DEFAULT_THRESHOLD = 0.8
 
 
 def norm(text):
@@ -228,6 +228,21 @@ def self_test():
         print("FAIL merged finding should union 3 anchors, got %d" % len(merged_finding["anchors"]))
     else:
         print("PASS merged finding unioned %d anchors" % len(merged_finding["anchors"]))
+
+    # 过合并防护：默认阈值下，"synthetic sample" vs "synthetic dataset"
+    # （Dice≈0.776，落入旧 0.7 会误合并的区间）应保持分离。
+    a = {"note_id": "A", "type": "finding", "text": "X raises Y by 3% in the synthetic sample",
+         "anchors": [], "conditions": [], "certainty": "reported", "status": "confirmed",
+         "conflicts_with": [], "related_to": []}
+    b = {"note_id": "B", "type": "finding", "text": "X raises Y by 3% in the synthetic dataset",
+         "anchors": [], "conditions": [], "certainty": "reported", "status": "confirmed",
+         "conflicts_with": [], "related_to": []}
+    m2, r2 = dedup([a, b], threshold=DEFAULT_THRESHOLD)
+    if len(m2) != 2:
+        ok = False
+        print("FAIL default threshold should NOT merge sample vs dataset, got %d" % len(m2))
+    else:
+        print("PASS default threshold keeps semantically-different sample/dataset separate")
     return ok
 
 
@@ -238,7 +253,7 @@ def main(argv=None):
     )
     p.add_argument("input", nargs="?", help="path to result.json (default: /app/output/result.json then ./result.json)")
     p.add_argument("--out", metavar="FILE", help="write merged result.json to FILE instead of stdout")
-    p.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD, help="bigram Dice threshold for near-duplicates (default 0.7)")
+    p.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD, help="bigram Dice threshold for near-duplicates (default 0.8)")
     p.add_argument("--self-test", action="store_true", help="run self-contained checks and exit")
     args = p.parse_args(argv)
 

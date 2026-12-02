@@ -188,6 +188,7 @@ python3 "/skills/weekly-skill/scripts/export_np.py" /app/output/result.json \
 
 ## 异常处理
 
+- **兜底必成（铁律）**：任何脚本报错/崩溃/JSON 解析失败/运行时异常，都必须**落盘一个合法的 `/app/output/result.json`**（至少含 `case_id`、`status`、`status_reason`，并回填 `output_contract` 全部字段），**退出码恒 0**，绝不空手交付。脚本失败不是评测失败：把失败如实写进 `status=partial` + `status_reason`，避免被判 `evaluation_error`。
 - 无文本层 → `status=failed/partial` + `uncertainty`；OCR 结果全标低置信。
 - 原文无法访问 → `status=failed` + 原因 + 人工接管位置。
 - 断言无支撑片段 → 改 `paraphrase`+`inferred`+低置信，不硬造 `quote`。

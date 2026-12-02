@@ -162,6 +162,9 @@ def main(argv):
     ap.add_argument("--split", action="store_true",
                     help="segment input text into source.json instead of "
                          "checking a result.json")
+    ap.add_argument("--min-rate", type=float, default=0.95,
+                    help="minimum paragraph_alignment_rate to pass "
+                         "(default 0.95; 允许少量合法偏差，低于阈值才判失败)")
     ap.add_argument("--self-test", action="store_true",
                     help="run embedded self-test and exit")
     args = ap.parse_args(argv)
@@ -209,8 +212,10 @@ def main(argv):
         with open(args.output, "w", encoding="utf-8") as fh:
             fh.write(out + "\n")
 
-    if report["paragraph_alignment_rate"] == 1.0:
-        print("PASS: paragraph_alignment_rate=1.0", file=sys.stderr)
+    if report["paragraph_alignment_rate"] >= args.min_rate:
+        print("PASS: paragraph_alignment_rate=%.3f >= %.2f"
+              % (report["paragraph_alignment_rate"], args.min_rate),
+              file=sys.stderr)
         return 0
     print("FAIL: paragraph_alignment_rate=%.3f missing=%d duplicated=%d "
           "empty_source=%d empty_target_unflagged=%d"

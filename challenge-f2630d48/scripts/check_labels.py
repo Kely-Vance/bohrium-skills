@@ -29,6 +29,7 @@ _LATIN = re.compile(r"[A-Za-z]")
 
 
 def _lang_of(s):
+    s = str(s or "")
     has_han = bool(_HAN.search(s))
     has_latin = bool(_LATIN.search(s))
     if has_han and has_latin:
@@ -41,8 +42,8 @@ def _lang_of(s):
 
 
 def _match(expected, actual):
-    e = (expected or "").strip()
-    a = (actual or "").strip()
+    e = str(expected or "").strip()
+    a = str(actual or "").strip()
     if not e:
         return "expected_empty"
     if e == a:
@@ -76,6 +77,9 @@ def _pixel_diff(orig, gen):
 
 
 def main():
+    if len(sys.argv) < 3:
+        print("用法: check_labels.py <mapping.json> <outdir>", file=sys.stderr)
+        return 2
     cfg_path, outdir = sys.argv[1], sys.argv[2]
     os.makedirs(outdir, exist_ok=True)
     with open(cfg_path, encoding="utf-8") as f:
@@ -83,6 +87,11 @@ def main():
 
     required = cfg.get("required_language")
     labels = cfg.get("labels", [])
+    if not isinstance(labels, list):
+        labels = []
+        parse_note = f"labels 不是列表（{str(cfg.get('labels'))[:40]}），按空列表处理"
+    else:
+        parse_note = None
     rows = []
     n_exact = n_mismatch = 0
     for lab in labels:
@@ -103,10 +112,13 @@ def main():
         "summary": {
             "n_labels": len(rows),
             "n_exact": n_exact,
+            "n_contains": sum(1 for r in rows if r["match"] == "contains"),
             "n_mismatch": n_mismatch,
             "n_language_violation": sum(1 for r in rows if r["language_ok"] is False),
         },
     }
+    if parse_note:
+        report["parse_note"] = parse_note
     diff = _pixel_diff(cfg.get("original_image"), cfg.get("generated_image"))
     if diff is not None:
         report["pixel_diff"] = diff

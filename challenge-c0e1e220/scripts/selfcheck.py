@@ -47,8 +47,17 @@ def _walk(o, path=""):
         yield path, o
 
 
-def _is_empty(v):
-    return v is None or (isinstance(v, (str, list, dict)) and len(v) == 0)
+def _is_empty(v, spec=None):
+    """字段是否未填：None 或空字符串恒为空；空 list/dict 仅当契约类型为 path/text/string 时算空
+    （如 exceptions=[] 是诚实答案"无异常"，不算未填）。"""
+    if v is None:
+        return True
+    if isinstance(v, str) and len(v) == 0:
+        return True
+    if isinstance(v, (list, dict)) and len(v) == 0:
+        t = spec.get("type") if isinstance(spec, dict) else None
+        return t in ("path", "file", "text", "string", "str")
+    return False
 
 
 def main(argv=None):
@@ -58,8 +67,23 @@ def main(argv=None):
     ap.add_argument("--base", default=None)
     args = ap.parse_args(argv)
 
-    with open(args.result, encoding="utf-8") as f:
-        result = json.load(f)
+    try:
+        with open(args.result, encoding="utf-8") as f:
+            result = json.load(f)
+    except Exception as e:
+        # result.json 损坏：如实报告，不崩溃（自检是报告不是门槛）
+        report = {"result": os.path.abspath(args.result), "base": os.path.abspath(args.base or ""),
+                  "fail": [f"result_json_parse_error: {type(e).__name__}: {e}"],
+                  "pass": [], "warn": [],
+                  "summary": {"n_pass": 0, "n_fail": 1, "n_warn": 0}}
+        out = os.path.join(args.base or ".", "selfcheck.json")
+        with open(out, "w", encoding="utf-8") as f:
+            json.dump(report, f, ensure_ascii=False, indent=2)
+        print(json.dumps(report["summary"], ensure_ascii=False))
+        print("FAIL:")
+        for x in report["fail"]:
+            print("  -", x)
+        return 0
     result_dir = os.path.dirname(os.path.abspath(args.result))
     base = args.base or result_dir
 
@@ -78,7 +102,8 @@ def main(argv=None):
     if isinstance(contract, dict) and contract:
         for field in contract:
             v = result.get(field)
-            if _is_empty(v):
+            spec = contract[field] if isinstance(contract[field], dict) else None
+            if _is_empty(v, spec):
                 fail.append(f"contract_field_empty: {field}")
             else:
                 ok.append(f"contract_field_ok: {field}")

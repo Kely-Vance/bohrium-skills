@@ -19,7 +19,6 @@ sci_data.py — 科研数据分析共享底座（D1 清洗 / D2 统计 / D3 可�
 import argparse
 import json
 import os
-import re
 import sqlite3
 import sys
 
@@ -67,6 +66,18 @@ _CJK_FONT = _setup_fonts()
 
 SENTINELS = ["", "na", "n/a", "nan", "null", "none", "-999", "-9999", "missing", ".", "未检测", "未检出"]
 
+# 大小写不敏感的 ASCII 缺失标记 + 精确匹配的数值/中文哨兵（正则，整值匹配）
+_SENTINEL_MAP = {r"(?i)^(na|n/a|nan|null|none|missing|\.)$": np.nan,
+                 r"^-999$": np.nan, r"^-9999$": np.nan,
+                 r"^未检测$": np.nan, r"^未检出$": np.nan}
+
+
+def _replace_sentinels(s):
+    """把缺失标记（大小写不敏感）替换为 NaN；空串单独精确处理。"""
+    s = s.str.strip()
+    s = s.replace(_SENTINEL_MAP, regex=True)
+    return s.replace("", np.nan)
+
 
 def load_dataframe(path):
     """自动识别 CSV / SQLite / JSON，返回 (df, meta)。"""
@@ -113,19 +124,27 @@ def _load_csv(path):
             sep = ";" if ";" in first else ("\t" if "\t" in first else r"\s+")
             df = pd.read_csv(path, sep=sep, encoding=meta.get("encoding", "utf-8"), engine="python")
             meta["sep"] = sep
-    return _coerce_dtypes(df), meta
+    return _coerce_dtypes(df, meta), meta
 
 
-def _coerce_dtypes(df):
-    """把明显是数值的列转成数值，并记录无法转换的比例。"""
-    for c in df.columns:
+def _coerce_dtypes(df, meta=None):
+    """把明显是数值的列转成数值；含非数值标签（trace/<LOD 等）的列保留 object 交给 clean 记录。
+    仅当「所有非缺失标记的值都可转数值」时才整体转换，绝不静默丢弃非数值标签。"""
+    notes = []
+    for c in list(df.columns):
         if df[c].dtype == object:
             s = df[c].astype(str).str.strip()
-            s = s.replace(SENTINELS, np.nan)
-            numeric = pd.to_numeric(s, errors="coerce")
-            frac = numeric.notna().mean()
-            if frac > 0.9:
+            s2 = _replace_sentinels(s)
+            numeric = pd.to_numeric(s2, errors="coerce")
+            non_empty = s2.notna() & (s2 != "")
+            if non_empty.any() and numeric[non_empty].notna().all():
+                n_before = int(df[c].isna().sum())
                 df[c] = numeric
+                n_after = int(df[c].isna().sum())
+                if n_after > n_before:
+                    notes.append({"action": "load_sentinel_to_nan", "column": c, "rows": n_after - n_before})
+    if meta is not None:
+        meta["load_notes"] = notes
     return df
 
 
@@ -138,7 +157,8 @@ def _load_json(path):
         df = pd.DataFrame(obj)
     else:
         raise ValueError("JSON 无法直接转为表格，需指定 records 结构")
-    return _coerce_dtypes(df), {"kind": "json", "path": path}
+    meta = {"kind": "json", "path": path}
+    return _coerce_dtypes(df, meta), meta
 
 
 def _load_sqlite(path):
@@ -151,7 +171,7 @@ def _load_sqlite(path):
     tbl = tables["name"].iloc[0]
     df = pd.read_sql(f"SELECT * FROM \"{tbl}\"", con)
     con.close()
-    return _coerce_dtypes(df), meta
+    return _coerce_dtypes(df, meta), meta
 
 
 # ---------------------------------------------------------------------------
@@ -195,7 +215,8 @@ def _num(x):
     if isinstance(x, (np.integer,)):
         return int(x)
     if isinstance(x, (np.floating, float)):
-        return round(float(x), 6)
+        # 6 位有效数字（而非 6 位小数）：极端 p 值如 4.9e-29 不被四舍五入成 0.0，保留科学信息
+        return float(f"{float(x):.6g}")
     return x
 
 
@@ -222,13 +243,16 @@ def clean(path, rules, outdir):
     os.makedirs(outdir, exist_ok=True)
     rules = rules or {}
     report = {"input_shape": [int(df.shape[0]), int(df.shape[1])], "actions": []}
+    # 加载期已做的哨兵→NaN 转换（coerce 时发生）如实并入报告，保证报告与结果表一致
+    for n in meta.get("load_notes") or []:
+        report["actions"].append(n)
 
-    # 1) 哨兵值 → NaN
+    # 1) 哨兵值 → NaN（大小写不敏感的缺失标记）
     sentinel_columns = rules.get("sentinel_columns") or list(df.columns)
     for c in sentinel_columns:
         if c in df.columns and df[c].dtype == object:
             before = int(df[c].isna().sum())
-            df[c] = df[c].astype(str).str.strip().replace(SENTINELS, np.nan)
+            df[c] = _replace_sentinels(df[c].astype(str).str.strip())
             after = int(df[c].isna().sum())
             if after > before:
                 report["actions"].append({"action": "sentinel_to_nan", "column": c, "rows": after - before})
@@ -245,28 +269,57 @@ def clean(path, rules, outdir):
         if c not in df.columns or not pd.api.types.is_numeric_dtype(df[c]):
             continue
         for s in (vals if isinstance(vals, list) else [vals]):
-            mask = df[c] == s
+            # 字符串哨兵在数值列上先转数值再比较（"-999" → -999.0），转不动则如实记录
+            try:
+                snum = s if isinstance(s, (int, float)) else float(s)
+            except (TypeError, ValueError):
+                report["actions"].append({"action": "numeric_sentinel_skipped", "column": c, "value": s,
+                                          "reason": "无法转为数值"})
+                continue
+            mask = df[c] == snum
             if mask.any():
                 df[c] = df[c].mask(mask)
                 report["actions"].append({"action": "numeric_sentinel_to_nan", "column": c, "value": s, "rows": int(mask.sum())})
 
     # 2) 缺失处理
     missing_rule = rules.get("missing") or {}
+    if not isinstance(missing_rule, dict):
+        missing_rule = {}
     drop_cols = missing_rule.get("drop_columns_if_missing_above", None)
     if drop_cols is not None:
-        for c in list(df.columns):
-            if df[c].isna().mean() > float(drop_cols):
-                df = df.drop(columns=[c])
-                report["actions"].append({"action": "drop_column", "column": c, "reason": "missing_ratio_too_high"})
+        try:
+            drop_th = float(drop_cols)
+        except (TypeError, ValueError):
+            drop_th = None
+            report["actions"].append({"action": "clean_rule_invalid", "rule": "drop_columns_if_missing_above",
+                                      "reason": f"阈值无法转数值: {drop_cols!r}"})
+        if drop_th is not None:
+            for c in list(df.columns):
+                if df[c].isna().mean() > drop_th:
+                    df = df.drop(columns=[c])
+                    report["actions"].append({"action": "drop_column", "column": c, "reason": "missing_ratio_too_high"})
     strategy = missing_rule.get("strategy", "flag_only")  # drop_rows | fill | flag_only
     fill_cols = missing_rule.get("fill_columns") or {}
+    if not isinstance(fill_cols, dict):
+        report["actions"].append({"action": "fill_unsupported", "reason": "fill_columns 需为 {列: 方法} 对象",
+                                  "spec": str(fill_cols)[:60]})
+        fill_cols = {}
     if strategy == "drop_rows":
         before = len(df)
         df = df.dropna(subset=missing_rule.get("subset", None))
         report["actions"].append({"action": "drop_rows_with_missing", "rows": before - len(df)})
     elif strategy == "fill":
-        for c, method in fill_cols.items():
+        for c, spec in fill_cols.items():
             if c not in df.columns or df[c].isna().sum() == 0:
+                continue
+            method = spec.get("method", "") if isinstance(spec, dict) else spec
+            if method not in ("mean", "median", "mode", "ffill", "bfill"):
+                # 不认识的填充方式：如实记录，不假报"已填充"
+                report["actions"].append({"action": "fill_unsupported", "column": c, "method": str(spec)})
+                continue
+            if method in ("mean", "median") and not pd.api.types.is_numeric_dtype(df[c]):
+                report["actions"].append({"action": "fill_unsupported", "column": c, "method": method,
+                                          "reason": "非数值列不能用均值/中位数"})
                 continue
             before_missing = int(df[c].isna().sum())
             if method in ("mean", "median"):
@@ -285,11 +338,18 @@ def clean(path, rules, outdir):
 
     # 3) 异常值
     outlier_rule = rules.get("outlier") or {}
-    if outlier_rule:
+    if outlier_rule and isinstance(outlier_rule, dict):
         method = outlier_rule.get("method", "iqr")
         action = outlier_rule.get("action", "flag")  # flag | winsorize | drop
         cols = outlier_rule.get("columns") or [c for c in df.columns if pd.api.types.is_numeric_dtype(df[c])]
-        k = float(outlier_rule.get("k", 1.5))
+        if not isinstance(cols, list):
+            cols = [cols]
+        try:
+            k = float(outlier_rule.get("k", 1.5))
+        except (TypeError, ValueError):
+            k = 1.5
+            report["actions"].append({"action": "clean_rule_invalid", "rule": "outlier.k",
+                                      "reason": f"k 无法转数值: {outlier_rule.get('k')!r}，按默认 1.5"})
         for c in cols:
             if c not in df.columns or not pd.api.types.is_numeric_dtype(df[c]):
                 continue
@@ -300,8 +360,13 @@ def clean(path, rules, outdir):
                 mu, sd = df[c].mean(), df[c].std()
                 lo, hi = mu - k * sd, mu + k * sd
             elif method == "bounds":
-                lo = float(outlier_rule.get("lower", {}).get(c, -np.inf))
-                hi = float(outlier_rule.get("upper", {}).get(c, np.inf))
+                try:
+                    lo = float((outlier_rule.get("lower") or {}).get(c, -np.inf))
+                    hi = float((outlier_rule.get("upper") or {}).get(c, np.inf))
+                except (TypeError, ValueError, AttributeError):
+                    report["actions"].append({"action": "clean_rule_invalid", "rule": "outlier.bounds",
+                                              "column": c, "reason": "lower/upper 无法转数值，已跳过"})
+                    continue
             else:
                 continue
             mask = (df[c] < lo) | (df[c] > hi)
@@ -329,27 +394,60 @@ def clean(path, rules, outdir):
         keep = dedup_rule.get("keep", "first")
         before = len(df)
         if keys:
-            df = df.drop_duplicates(subset=keys, keep=keep)
+            missing = [k for k in keys if k not in df.columns]
+            if missing:
+                # 键引用被删列：如实记录，不崩溃
+                report["actions"].append({"action": "dedup_skipped", "keys": keys,
+                                          "reason": f"键列不存在: {missing}"})
+            else:
+                df = df.drop_duplicates(subset=keys, keep=keep)
+                report["actions"].append({"action": "deduplicate", "keys": keys, "rows": before - len(df)})
         else:
             df = df.drop_duplicates(keep=keep)
-        report["actions"].append({"action": "deduplicate", "keys": keys, "rows": before - len(df)})
+            report["actions"].append({"action": "deduplicate", "keys": None, "rows": before - len(df)})
 
-    # 5) 单位/类型转换
+    # 5) 单位/类型转换（含非数值标签时绝不整体 coerce，避免静默丢信息）
     convert_rule = rules.get("convert") or {}
-    for c, spec in convert_rule.items():
-        if c not in df.columns:
-            continue
-        factor = spec.get("factor")
-        if factor:
-            df[c] = pd.to_numeric(df[c], errors="coerce") * float(factor)
-            report["actions"].append({"action": "convert_unit", "column": c, "factor": factor})
-        target = spec.get("to_type")
-        if target == "datetime":
-            df[c] = pd.to_datetime(df[c], errors="coerce")
-            report["actions"].append({"action": "convert_type", "column": c, "to": "datetime"})
-        elif target == "numeric":
-            df[c] = pd.to_numeric(df[c], errors="coerce")
-            report["actions"].append({"action": "convert_type", "column": c, "to": "numeric"})
+    if isinstance(convert_rule, dict):
+        for c, spec in convert_rule.items():
+            if c not in df.columns or not isinstance(spec, dict):
+                continue
+            factor = spec.get("factor")
+            if factor:
+                try:
+                    factor_f = float(factor)
+                except (TypeError, ValueError):
+                    report["actions"].append({"action": "convert_skipped", "column": c,
+                                              "reason": f"factor 无法转数值: {factor!r}"})
+                    factor_f = None
+                if factor_f is not None:
+                    num = pd.to_numeric(df[c], errors="coerce")
+                    n_lost = int((df[c].notna() & num.isna()).sum())
+                    if n_lost:
+                        report["actions"].append({"action": "convert_skipped", "column": c, "rows": n_lost,
+                                                  "reason": "含无法转数值的标签（如 trace/<LOD），未整体换算"})
+                    else:
+                        df[c] = num * factor_f
+                        report["actions"].append({"action": "convert_unit", "column": c, "factor": factor})
+            target = spec.get("to_type")
+            if target == "datetime":
+                dt = pd.to_datetime(df[c], errors="coerce")
+                n_lost = int((df[c].notna() & dt.isna()).sum())
+                if n_lost:
+                    report["actions"].append({"action": "convert_skipped", "column": c, "rows": n_lost,
+                                              "reason": "存在无法解析的日期/格式不统一"})
+                else:
+                    df[c] = dt
+                    report["actions"].append({"action": "convert_type", "column": c, "to": "datetime"})
+            elif target == "numeric":
+                num = pd.to_numeric(df[c], errors="coerce")
+                n_lost = int((df[c].notna() & num.isna()).sum())
+                if n_lost:
+                    report["actions"].append({"action": "convert_skipped", "column": c, "rows": n_lost,
+                                              "reason": "含无法转数值的标签"})
+                else:
+                    df[c] = num
+                    report["actions"].append({"action": "convert_type", "column": c, "to": "numeric"})
 
     report["output_shape"] = [int(df.shape[0]), int(df.shape[1])]
     report["output_columns"] = [str(c) for c in df.columns]
@@ -387,7 +485,7 @@ def _describe_col(s):
 
 
 def _normality(x):
-    x = x.dropna()
+    x = pd.Series(x).dropna()
     if len(x) < 3:
         return {"test": "shapiro", "w": None, "p": None, "normal": None, "note": "样本量不足"}
     if x.nunique() <= 1:
@@ -455,11 +553,17 @@ def compare_two(a, b, paired=False, alpha=0.05):
         a, b = a.align(b, join="inner")
         a, b = a.dropna(), b.dropna()
         out["n"] = int(len(a))
-    norm_a = _normality(a)["normal"]
-    norm_b = _normality(b)["normal"]
     out["normality_a"] = _normality(a)
     out["normality_b"] = _normality(b)
-    parametric = norm_a is not False and norm_b is not False and len(a) >= 2 and len(b) >= 2
+    # 常量组（方差为 0）：差异检验未定义，不能跑 t 检验（会得出误导性 p）
+    if not paired and (a.nunique() <= 1 or b.nunique() <= 1):
+        out.update({"error": "存在常量组（方差为 0），差异检验未定义",
+                    "method": None, "p": None, "significant": None})
+        return out
+    norm_a = out["normality_a"]["normal"]
+    norm_b = out["normality_b"]["normal"]
+    # 只有明确判为正态才走参数检验；无法判定（小样本/常量）一律回退非参数
+    parametric = norm_a is True and norm_b is True
     if parametric:
         if paired:
             t, p = sps.ttest_rel(a, b)
@@ -506,7 +610,11 @@ def compare_multi(groups, alpha=0.05):
         out["error"] = "分组不足"
         return out
     arrs = list(groups.values())
-    all_normal = all(_normality(a)["normal"] is not False for a in arrs)
+    const = [str(k) for k, v in groups.items() if v.nunique() <= 1]
+    if const:
+        out["note"] = f"常量组 {const}（方差为 0），方差分析假设不成立，请谨慎解读"
+        out["constant_groups"] = const
+    all_normal = all(_normality(a)["normal"] is True for a in arrs) and not const
     var_p = sps.levene(*arrs)[1] if len(arrs) > 1 else None
     if all_normal:
         f, p = sps.f_oneway(*arrs)
@@ -573,13 +681,19 @@ def correlate(x, y, method="auto", alpha=0.05):
     if x.nunique() <= 1 or y.nunique() <= 1:
         out.update({"error": "变量为常量，相关系数未定义", "r": None, "p": None, "significant": None})
         return out
+    if method not in ("auto", "pearson", "spearman", "kendall"):
+        out["error"] = f"未知相关方法: {method}（可选 auto/pearson/spearman/kendall）"
+        return out
     normal = _normality(x)["normal"] is not False and _normality(y)["normal"] is not False
-    if method == "spearman" or (method == "auto" and not normal):
-        r, p = sps.spearmanr(x, y)
-        out["method"] = "spearman"
-    else:
+    if method == "pearson" or (method == "auto" and normal):
         r, p = sps.pearsonr(x, y)
         out["method"] = "pearson"
+    elif method == "kendall":
+        r, p = sps.kendalltau(x, y)
+        out["method"] = "kendall"
+    else:
+        r, p = sps.spearmanr(x, y)
+        out["method"] = "spearman"
     out.update({"r": _num(float(r)), "p": _num(float(p)), "significant": bool(p < alpha)})
     return out
 
@@ -587,12 +701,21 @@ def correlate(x, y, method="auto", alpha=0.05):
 def stats(path, plan, outdir):
     df, meta = load_dataframe(path)
     os.makedirs(outdir, exist_ok=True)
+    if not isinstance(plan, dict):
+        result_note = {"note": f"统计计划不是对象（{str(plan)[:40]}），已忽略"}
+        plan = {}
+    else:
+        result_note = {}
     plan = plan or {}
     result = {"path": meta["path"], "kind": meta["kind"]}
+    result.update(result_note)
 
     # 描述统计
     desc_cols = plan.get("describe_columns") or [c for c in df.columns if pd.api.types.is_numeric_dtype(df[c])]
     result["descriptive"] = {str(c): _describe_col(df[c]) for c in desc_cols if c in df.columns}
+    missing_desc = [str(c) for c in desc_cols if c not in df.columns]
+    if missing_desc:
+        result["descriptive_missing_columns"] = missing_desc
 
     # 组间比较
     if plan.get("compare"):
@@ -601,7 +724,11 @@ def stats(path, plan, outdir):
         group_col = cmp.get("group_column")
         paired = bool(cmp.get("paired", False))
         groups = cmp.get("groups")
-        if groups and col:
+        if (col is not None and col not in df.columns) or (group_col is not None and group_col not in df.columns):
+            result["comparison"] = {"error": f"列不存在: column={col}, group_column={group_col}（可用列: {list(df.columns)}）"}
+        elif groups and col and not group_col:
+            result["comparison"] = {"error": "指定 groups 时必须同时指定 group_column"}
+        elif groups and col:
             result["comparison"] = compare_two(df.loc[df[group_col] == groups[0], col], df.loc[df[group_col] == groups[1], col], paired=paired)
         elif col and group_col:
             gvals = [g for g in df[group_col].dropna().unique()]
@@ -613,12 +740,18 @@ def stats(path, plan, outdir):
     # 相关
     if plan.get("correlate"):
         cr = plan["correlate"]
-        result["correlation"] = correlate(df[cr["x"]], df[cr["y"]], method=cr.get("method", "auto"))
+        if cr.get("x") not in df.columns or cr.get("y") not in df.columns:
+            result["correlation"] = {"error": f"列不存在: x={cr.get('x')}, y={cr.get('y')}（可用列: {list(df.columns)}）"}
+        else:
+            result["correlation"] = correlate(df[cr["x"]], df[cr["y"]], method=cr.get("method", "auto"))
 
     # 分类关联
     if plan.get("categorical"):
         ct = plan["categorical"]
-        result["categorical_association"] = categorical_association(df[ct["x"]], df[ct["y"]])
+        if ct.get("x") not in df.columns or ct.get("y") not in df.columns:
+            result["categorical_association"] = {"error": f"列不存在: x={ct.get('x')}, y={ct.get('y')}（可用列: {list(df.columns)}）"}
+        else:
+            result["categorical_association"] = categorical_association(df[ct["x"]], df[ct["y"]])
 
     with open(os.path.join(outdir, "stats.json"), "w", encoding="utf-8") as f:
         json.dump(result, f, ensure_ascii=False, indent=2, default=_json_safe)
@@ -640,6 +773,8 @@ def _errbar_style(df, plan):
 def plot(path, plan, outdir):
     df, meta = load_dataframe(path)
     os.makedirs(outdir, exist_ok=True)
+    if not isinstance(plan, dict):
+        return {"kind": None, "error": f"绘图计划不是对象（{str(plan)[:40]}）", "caption": None}
     plan = plan or {}
     kind = plan.get("kind", "auto")
     x = plan.get("x")
@@ -653,16 +788,25 @@ def plot(path, plan, outdir):
     if kind == "auto":
         if x is None and y is None:
             raise ValueError("plot 需要指定 x/y 或 kind")
-        xd = df[x].dtype if x else None
-        yd = df[y].dtype if y else None
+        y_is_num = y is None or pd.api.types.is_numeric_dtype(df[y])
         x_cat = x is not None and (pd.api.types.is_object_dtype(df[x]) or pd.api.types.is_categorical_dtype(df[x]) or df[x].nunique() < 10)
-        y_cat = y is not None and (pd.api.types.is_object_dtype(df[y]) or df[y].nunique() < 10)
-        if group:
+        y_cat = y is not None and not y_is_num
+        if y is not None and not y_is_num:
+            kind = "count"  # 分类 y 只能计数，不可均值/箱线/散点
+        elif group:
             kind = "bar" if x_cat else "line"
         elif x is not None and y is not None:
             kind = "bar" if (x_cat and not y_cat) else ("scatter" if (not x_cat and not y_cat) else "box")
         else:
-            kind = "hist" if y else "bar"
+            kind = "hist" if y else "count"
+
+    # 列存在性校验：缺列返回明确错误而不是 KeyError 崩溃
+    for col in (x, y, group):
+        if col is not None and col not in df.columns:
+            return {"kind": kind, "error": f"列不存在: {col}（可用列: {list(df.columns)}）", "caption": None}
+    # 缺 y 的 bar/line/scatter 退化为 x 计数，不崩溃
+    if y is None and kind in ("bar", "line", "scatter"):
+        kind = "count"
 
     fig, ax = plt.subplots(figsize=(6.5, 4.5))
     caption_parts = []
@@ -715,6 +859,8 @@ def plot(path, plan, outdir):
             ax.scatter(sub[x], sub[y], color=COLORS[0], s=20)
             caption_parts.append(f"scatter {y} vs {x}, n={len(sub)}")
     elif kind == "box":
+        if y is not None and not pd.api.types.is_numeric_dtype(df[y]):
+            return {"kind": kind, "error": f"box 需要数值列 y（{y} 为非数值），请改 kind=count 或指定数值列", "caption": None}
         if group:
             cats = df[group].dropna().unique()
             data = [df.loc[df[group] == c, y].dropna() for c in cats]
@@ -730,6 +876,19 @@ def plot(path, plan, outdir):
     elif kind == "hist":
         ax.hist(df[y].dropna(), bins=plan.get("bins", 20), color=COLORS[0], edgecolor="white")
         caption_parts.append(f"histogram of {y}")
+    elif kind == "count":
+        # 分类变量计数图：x 的各类计数（可按 y/group 分组），不依赖数值 y
+        if x is None:
+            raise ValueError("count 需要指定 x")
+        other = group if group else (y if y is not None else None)
+        if other is not None:
+            ct = pd.crosstab(df[x].astype(str), df[other].astype(str))
+            ct.plot(kind="bar", ax=ax, color=COLORS[:max(1, len(ct.columns))])
+            caption_parts.append(f"count of {x} by {other}")
+        else:
+            cnt = df[x].astype(str).value_counts()
+            ax.bar([str(c) for c in cnt.index], cnt.values, color=COLORS[0])
+            caption_parts.append(f"count of {x}")
     else:
         raise ValueError(f"unsupported kind: {kind}")
 
@@ -770,7 +929,14 @@ def plot(path, plan, outdir):
 def pipeline(data_path, config, outdir):
     """导入→清洗→统计→出图→报告 串行执行，保存每步中间产物与统一报告。"""
     os.makedirs(outdir, exist_ok=True)
+    if not isinstance(config, dict):
+        config = {}
+        plan_note = "编排配置不是对象，已忽略"
+    else:
+        plan_note = None
     result = {"input": os.path.abspath(data_path), "steps": []}
+    if plan_note:
+        result["note"] = plan_note
 
     info, _ = inspect(data_path)
     result["inspect"] = info
@@ -778,22 +944,34 @@ def pipeline(data_path, config, outdir):
 
     data_for_next = data_path
     if config.get("clean_rules"):
-        clean_out = os.path.join(outdir, "clean")
-        cleaned_csv, clean_report = clean(data_path, config["clean_rules"], clean_out)
-        result["clean_report"] = clean_report
-        result["cleaned_csv"] = cleaned_csv
-        result["steps"].append("clean")
-        data_for_next = cleaned_csv
+        try:
+            clean_out = os.path.join(outdir, "clean")
+            cleaned_csv, clean_report = clean(data_path, config["clean_rules"], clean_out)
+            result["clean_report"] = clean_report
+            result["cleaned_csv"] = cleaned_csv
+            result["steps"].append("clean")
+            data_for_next = cleaned_csv
+        except Exception as e:
+            result["clean_report"] = {"error": f"{type(e).__name__}: {e}"}
+            result["steps"].append("clean_error")
 
     if config.get("stats_plan"):
-        stats_out = os.path.join(outdir, "stats")
-        result["stats"] = stats(data_for_next, config["stats_plan"], stats_out)
-        result["steps"].append("stats")
+        try:
+            stats_out = os.path.join(outdir, "stats")
+            result["stats"] = stats(data_for_next, config["stats_plan"], stats_out)
+            result["steps"].append("stats")
+        except Exception as e:
+            result["stats"] = {"error": f"{type(e).__name__}: {e}"}
+            result["steps"].append("stats_error")
 
     if config.get("plot_plan"):
-        plot_out = os.path.join(outdir, "plot")
-        result["plot"] = plot(data_for_next, config["plot_plan"], plot_out)
-        result["steps"].append("plot")
+        try:
+            plot_out = os.path.join(outdir, "plot")
+            result["plot"] = plot(data_for_next, config["plot_plan"], plot_out)
+            result["steps"].append("plot")
+        except Exception as e:
+            result["plot"] = {"error": f"{type(e).__name__}: {e}"}
+            result["steps"].append("plot_error")
 
     result["outputs_dir"] = os.path.abspath(outdir)
     with open(os.path.join(outdir, "pipeline_report.json"), "w", encoding="utf-8") as f:
@@ -918,6 +1096,37 @@ def self_test():
     _, mrep = clean(mcsv, {}, os.path.join(d, "mclean"))
     acts = [a["action"] for a in mrep["actions"]]
     assert "flag_non_numeric" in acts, "含非数值标签应 flag，而非静默丢"
+
+    # —— 红蓝对抗回归：常量组差异检验必须报错，不能跑 t 检验 ——
+    cres = compare_two([5, 5, 5, 5, 5, 5], [1, 2, 3, 4, 5, 6])
+    assert cres.get("error") and cres.get("method") is None, "常量组应报未定义，不能出 t 检验 p 值"
+
+    # —— 红蓝对抗回归：分类 y 的 auto 选图不得崩溃（应退化为 count）——
+    cdf = pd.DataFrame({"xcat": ["A", "B", "C"] * 4, "ycat": ["p", "q", "r", "s"] * 3})
+    ccsv = os.path.join(d, "catcat.csv")
+    cdf.to_csv(ccsv, index=False)
+    cres2 = plot(ccsv, {"kind": "auto", "x": "xcat", "y": "ycat"}, os.path.join(d, "cc"))
+    assert cres2.get("kind") == "count" and not cres2.get("error"), "分类 y 的 auto 图应退化为 count 不崩溃"
+
+    # —— 红蓝对抗回归：convert 含非数值标签不整体 coerce、dedup 引用删列不崩溃 ——
+    m2 = pd.DataFrame({"m": ["1.5", "2.0", "trace", "3.0"]})
+    m2.to_csv(os.path.join(d, "m2.csv"), index=False)
+    _, m2rep = clean(os.path.join(d, "m2.csv"), {"convert": {"m": {"factor": 1000.0}}}, os.path.join(d, "m2o"))
+    assert any(a["action"] == "convert_skipped" for a in m2rep["actions"]), "含非数值标签的单位转换应跳过并记录"
+    ddf = pd.DataFrame({"id": [1, 1, 2, 3], "v": [1, 2, 3, 4], "bad": [None, 1, 2, 3]})
+    ddf.to_csv(os.path.join(d, "dd.csv"), index=False)
+    _, ddrep = clean(os.path.join(d, "dd.csv"),
+                     {"missing": {"drop_columns_if_missing_above": 0.0}, "deduplicate": {"keys": ["bad"]}},
+                     os.path.join(d, "ddo"))
+    assert any(a["action"] == "dedup_skipped" for a in ddrep["actions"]), "dedup 引用删列应跳过不崩溃"
+
+    # —— 红蓝对抗回归：显式 box + 非数值 y 必须返回明确错误不崩溃 ——
+    bres = plot(ccsv, {"kind": "box", "x": "xcat", "y": "ycat"}, os.path.join(d, "boxc"))
+    assert bres.get("error") and bres.get("kind") == "box", "显式 box 分类 y 应返回明确错误"
+
+    # —— 红蓝对抗回归：describe_columns 引用缺失列要如实报告 ——
+    sres = stats(ccsv, {"describe_columns": ["不存在列", "xcat"]}, os.path.join(d, "sm"))
+    assert sres.get("descriptive_missing_columns") == ["不存在列"], "describe 缺失列应如实列出"
 
     print("SELF_TEST PASS")
     print(json.dumps(res["comparison"], ensure_ascii=False, indent=2, default=_json_safe))

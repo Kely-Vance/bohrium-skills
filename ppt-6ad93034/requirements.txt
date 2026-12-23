@@ -2,3 +2,4 @@
 python-pptx>=1.0
 pillow>=10.0
 # 渲染校验依赖系统工具：LibreOffice(soffice)、poppler-utils(pdftotext)
+pypdf

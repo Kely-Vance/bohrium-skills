@@ -24,14 +24,22 @@ def main():
     out_path = sys.argv[3] if len(sys.argv) > 3 else "result.json"
 
     case = {}
+    case_error = None
     if os.path.exists(case_path):
-        with open(case_path, encoding="utf-8") as f:
-            case = json.load(f)
+        try:
+            with open(case_path, encoding="utf-8") as f:
+                case = json.load(f)
+        except Exception as e:
+            case_error = f"{type(e).__name__}: {e}"
+            case = {}
 
     mapping = {}
     if mapping_path and os.path.exists(mapping_path):
-        with open(mapping_path, encoding="utf-8") as f:
-            mapping = json.load(f)
+        try:
+            with open(mapping_path, encoding="utf-8") as f:
+                mapping = json.load(f)
+        except Exception:
+            mapping = {}
 
     result = {}
     if case.get("case_id") is not None:
@@ -45,9 +53,13 @@ def main():
             contract_fields.append(field)
             if field == "case_id":
                 continue  # case_id 已从 case.json 顶层读取，不被 mapping 覆盖
-            val = mapping.get(field)
-            if val is None and isinstance(spec, dict):
+            if field in mapping:
+                # 显式值优先（含显式 None = 诚实表示"无该产物"，绝不用默认值覆盖，避免伪造）
+                val = mapping[field]
+            elif isinstance(spec, dict):
                 val = spec.get("value")  # path 型契约的期望值兜底（如 figure.png）
+            else:
+                val = spec  # {field: 默认值} 格式
             result[field] = val
     elif isinstance(contract, list):
         # 列表契约：[field1, field2, ...]（如 P2 的 7 字段）
@@ -67,6 +79,9 @@ def main():
     result.setdefault("uncertainty", "")
     result.setdefault("change_records", [])
 
+    if case_error:
+        result["case_parse_error"] = case_error
+
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(result, f, ensure_ascii=False, indent=2)
 
@@ -74,6 +89,7 @@ def main():
         "case_id": result.get("case_id"),
         "contract_fields": contract_fields,
         "result_fields": list(result.keys()),
+        "case_parse_error": case_error,
         "wrote": os.path.abspath(out_path),
     }, ensure_ascii=False))
     return 0

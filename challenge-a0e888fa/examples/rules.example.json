@@ -1,0 +1,8 @@
+{
+  "sentinel_columns": ["浓度_mgL", "检测时间"],
+  "numeric_sentinels": {"浓度_mgL": [-999]},
+  "missing": {"strategy": "flag_only"},
+  "outlier": {"method": "bounds", "action": "flag", "upper": {"浓度_mgL": 20}},
+  "deduplicate": {"keys": ["样品编号"], "keep": "first"},
+  "convert": {"浓度_mgL": {"factor": 1000, "to_type": "numeric"}}
+}

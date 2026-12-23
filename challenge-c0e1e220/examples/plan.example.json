@@ -1,0 +1,4 @@
+{
+  "describe_columns": ["指标值"],
+  "compare": {"column": "指标值", "group_column": "分组"}
+}

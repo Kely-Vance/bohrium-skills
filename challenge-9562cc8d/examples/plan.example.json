@@ -1,0 +1,8 @@
+{
+  "kind": "scatter",
+  "x": "sepal_length_cm",
+  "y": "sepal_width_cm",
+  "group": "species",
+  "title": "Iris sepal length vs width by species (synthetic example)",
+  "error_bar": "none"
+}

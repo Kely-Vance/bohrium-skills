@@ -1,0 +1,1 @@
+# check_style.py 仅用 Python 标准库（xml/re/json），无第三方依赖。

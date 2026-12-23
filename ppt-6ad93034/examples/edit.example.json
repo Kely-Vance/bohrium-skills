@@ -1,0 +1,24 @@
+{
+  "edits": [
+    {
+      "slide": 1,
+      "title": "Updated Title",
+      "bullets": [
+        "revised point 1",
+        "revised point 2"
+      ]
+    }
+  ],
+  "add_slides": [
+    {
+      "layout": "Title and Content",
+      "title": "Added Slide",
+      "bullets": [
+        "new content"
+      ]
+    }
+  ],
+  "remove_slides": [
+    2
+  ]
+}

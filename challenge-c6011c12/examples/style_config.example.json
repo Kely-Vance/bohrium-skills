@@ -1,0 +1,13 @@
+{
+  "style_rules": {
+    "palette": ["#1f77b4", "#d62728", "#2ca02c"],
+    "font": "Arial",
+    "object_conventions": "酶体用圆角矩形、箭头用实线三角、锚点用实心圆",
+    "icon_style": "图标线宽 2pt，端点圆角，统一主色"
+  },
+  "asset_mapping": [
+    {"asset": "enzyme_icon.svg", "target": "所有酶节点"},
+    {"asset": "arrow_style", "target": "所有反应箭头"}
+  ],
+  "preserve": ["scientific_content", "layout_orientation", "node_counts"]
+}

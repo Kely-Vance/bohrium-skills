@@ -1,0 +1,51 @@
+{
+  "style": {
+    "title_size": 26,
+    "body_size": 15
+  },
+  "slides": [
+    {
+      "layout": "Title Slide",
+      "title": "Title of the Talk",
+      "notes": "问候与开场",
+      "evidence": {
+        "source": "paper.pdf",
+        "location": "Title/Abstract",
+        "kind": "text"
+      }
+    },
+    {
+      "layout": "Title and Content",
+      "title": "Motivation",
+      "bullets": [
+        "Problem statement",
+        "Existing gap",
+        "Our contribution"
+      ],
+      "notes": "过渡到方法",
+      "evidence": {
+        "source": "paper.pdf",
+        "location": "Sec 1",
+        "kind": "text"
+      }
+    },
+    {
+      "layout": "Title and Content",
+      "title": "Results",
+      "bullets": [
+        "Metric A improved by X%",
+        "Metric B comparable"
+      ],
+      "notes": "强调图3",
+      "evidence": {
+        "source": "paper.pdf",
+        "location": "Fig 3",
+        "kind": "figure"
+      }
+    },
+    {
+      "layout": "Section Header",
+      "title": "Methods"
+    }
+  ]
+}

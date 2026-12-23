@@ -1,0 +1,23 @@
+{
+  "style": {
+    "font_name": "Calibri",
+    "title_size": 24,
+    "body_size": 14,
+    "accent": "1F4E79"
+  },
+  "slides": [
+    {
+      "layout": "Title Slide",
+      "title": "Template Adopted",
+      "notes": "校验母版继承"
+    },
+    {
+      "layout": "Title and Content",
+      "title": "Consistent Layout",
+      "bullets": [
+        "item one",
+        "item two"
+      ]
+    }
+  ]
+}

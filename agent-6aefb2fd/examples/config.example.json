@@ -1,0 +1,6 @@
+{
+  "clean_rules": {"missing": {"strategy": "flag_only"}, "deduplicate": {}},
+  "stats_plan": {"describe_columns": ["sepal_length"],
+                 "compare": {"column": "sepal_length", "group_column": "species"}},
+  "plot_plan": {"kind": "box", "y": "sepal_length", "group": "species"}
+}

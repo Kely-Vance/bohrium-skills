@@ -1,0 +1,928 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+sci_data.py — 科研数据分析共享底座（D1 清洗 / D2 统计 / D3 可视化 / D4 多步骤）
+
+确定性工具，弱模型只负责调用与解读。所有数值由脚本精确计算，所有报告如实记录
+口径与不确定项，绝不静默丢数据、绝不编造结论。
+
+依赖：标准库 + pandas + numpy + scipy + matplotlib（运行时 scientific-python 自带）。
+
+子命令：
+  inspect <path>                     数据加载与结构检查（CSV/SQLite/JSON）
+  clean   <path> <rules.json> <out>  按规则清洗，输出 cleaned.csv + clean_report.json
+  stats   <path> <plan.json> <out>   描述/组间比较/相关，输出 stats.json
+  plot    <path> <plan.json> <out>   出图，输出 figure.svg + figure.png + caption.txt
+  --self-test
+"""
+
+import argparse
+import json
+import os
+import re
+import sqlite3
+import sys
+
+import numpy as np
+import pandas as pd
+from scipy import stats as sps
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import matplotlib.font_manager as fm
+
+# 发表级导出：PDF/EPS 内嵌 TrueType 字体；负号用 ASCII；中文字体自适应
+matplotlib.rcParams["pdf.fonttype"] = 42
+matplotlib.rcParams["ps.fonttype"] = 42
+matplotlib.rcParams["axes.unicode_minus"] = False
+
+_CJK_PREFER = [
+    "Noto Sans CJK SC", "Noto Sans CJK", "Source Han Sans SC", "Source Han Sans CN",
+    "WenQuanYi Zen Hei", "WenQuanYi Micro Hei", "SimHei", "Microsoft YaHei",
+    "AR PL UMing CN", "Droid Sans Fallback",
+]
+
+
+def _setup_fonts():
+    """尽力加载 CJK 字体，避免中文乱码；找不到时返回 None（脚本仍可用 DejaVu）。"""
+    try:
+        available = {f.name for f in fm.fontManager.ttflist}
+    except Exception:
+        return None
+    for name in _CJK_PREFER:
+        if name in available:
+            matplotlib.rcParams["font.family"] = [name, "DejaVu Sans"]
+            matplotlib.rcParams["font.sans-serif"] = [name, "DejaVu Sans"]
+            return name
+    return None
+
+
+_CJK_FONT = _setup_fonts()
+
+
+# ---------------------------------------------------------------------------
+# 数据加载
+# ---------------------------------------------------------------------------
+
+SENTINELS = ["", "na", "n/a", "nan", "null", "none", "-999", "-9999", "missing", ".", "未检测", "未检出"]
+
+
+def load_dataframe(path):
+    """自动识别 CSV / SQLite / JSON，返回 (df, meta)。"""
+    path = os.path.abspath(path)
+    if not os.path.exists(path):
+        raise FileNotFoundError(path)
+    ext = os.path.splitext(path)[1].lower()
+    if ext in (".sqlite", ".sqlite3", ".db"):
+        return _load_sqlite(path)
+    if ext == ".json":
+        return _load_json(path)
+    return _load_csv(path)
+
+
+def _load_csv(path):
+    meta = {"kind": "csv", "path": path}
+    # 尝试常见编码
+    df = None
+    for enc in ("utf-8", "utf-8-sig", "gbk", "gb18030", "latin-1"):
+        try:
+            df = pd.read_csv(path, encoding=enc)
+            meta["encoding"] = enc
+            break
+        except pd.errors.EmptyDataError:
+            # 空文件/无列：返回空 DataFrame，由调用方如实报告，不崩溃
+            df = pd.DataFrame()
+            meta["encoding"] = enc
+            meta["empty"] = True
+            break
+        except (UnicodeDecodeError, UnicodeError):
+            continue
+    if df is None:
+        # 最后尝试：忽略错误读
+        df = pd.read_csv(path, encoding="latin-1", errors="replace")
+        meta["encoding"] = "latin-1(replaced)"
+    if df.shape[0] == 0 or df.shape[1] == 0:
+        # 空表/无列：返回空 DataFrame 并标记，由调用方如实报告，不崩溃
+        meta["empty"] = True
+        return df, meta
+    # 单列无分隔时按空白/分号切分
+    if df.shape[1] == 1:
+        first = str(df.iloc[0, 0])
+        if ";" in first or "\t" in first or (" " in first and "," not in first):
+            sep = ";" if ";" in first else ("\t" if "\t" in first else r"\s+")
+            df = pd.read_csv(path, sep=sep, encoding=meta.get("encoding", "utf-8"), engine="python")
+            meta["sep"] = sep
+    return _coerce_dtypes(df), meta
+
+
+def _coerce_dtypes(df):
+    """把明显是数值的列转成数值，并记录无法转换的比例。"""
+    for c in df.columns:
+        if df[c].dtype == object:
+            s = df[c].astype(str).str.strip()
+            s = s.replace(SENTINELS, np.nan)
+            numeric = pd.to_numeric(s, errors="coerce")
+            frac = numeric.notna().mean()
+            if frac > 0.9:
+                df[c] = numeric
+    return df
+
+
+def _load_json(path):
+    with open(path, encoding="utf-8") as f:
+        obj = json.load(f)
+    if isinstance(obj, list):
+        df = pd.DataFrame(obj)
+    elif isinstance(obj, dict) and any(isinstance(v, list) for v in obj.values()):
+        df = pd.DataFrame(obj)
+    else:
+        raise ValueError("JSON 无法直接转为表格，需指定 records 结构")
+    return _coerce_dtypes(df), {"kind": "json", "path": path}
+
+
+def _load_sqlite(path):
+    con = sqlite3.connect(path)
+    tables = pd.read_sql("SELECT name FROM sqlite_master WHERE type='table'", con)
+    meta = {"kind": "sqlite", "path": path, "tables": tables["name"].tolist()}
+    if tables.empty:
+        con.close()
+        raise ValueError("SQLite 无表")
+    tbl = tables["name"].iloc[0]
+    df = pd.read_sql(f"SELECT * FROM \"{tbl}\"", con)
+    con.close()
+    return _coerce_dtypes(df), meta
+
+
+# ---------------------------------------------------------------------------
+# inspect
+# ---------------------------------------------------------------------------
+
+def inspect(path):
+    df, meta = load_dataframe(path)
+    info = {
+        "path": meta["path"],
+        "kind": meta["kind"],
+        "tables": meta.get("tables"),
+        "shape": [int(df.shape[0]), int(df.shape[1])],
+        "columns": [],
+    }
+    for c in df.columns:
+        s = df[c]
+        col = {
+            "name": str(c),
+            "dtype": str(s.dtype),
+            "n_missing": int(s.isna().sum()),
+            "n_unique": int(s.nunique(dropna=True)),
+            "missing_ratio": round(float(s.isna().mean()), 4),
+        }
+        if pd.api.types.is_numeric_dtype(s):
+            col["min"] = _num(s.min())
+            col["max"] = _num(s.max())
+            col["mean"] = _num(s.mean())
+            col["std"] = _num(s.std())
+        info["columns"].append(col)
+    # 重复
+    info["n_exact_duplicates"] = int(df.duplicated().sum())
+    info["n_rows"] = int(df.shape[0])
+    info["n_complete_rows"] = int(df.dropna().shape[0])
+    return info, df
+
+
+def _num(x):
+    if x is None or (isinstance(x, float) and (np.isnan(x) or np.isinf(x))):
+        return None
+    if isinstance(x, (np.integer,)):
+        return int(x)
+    if isinstance(x, (np.floating, float)):
+        return round(float(x), 6)
+    return x
+
+
+def _json_safe(o):
+    if isinstance(o, (np.integer,)):
+        return int(o)
+    if isinstance(o, (np.floating,)):
+        return float(o)
+    if isinstance(o, (np.bool_,)):
+        return bool(o)
+    if isinstance(o, np.ndarray):
+        return o.tolist()
+    if isinstance(o, (pd.Timestamp,)):
+        return str(o)
+    return str(o)
+
+
+# ---------------------------------------------------------------------------
+# clean
+# ---------------------------------------------------------------------------
+
+def clean(path, rules, outdir):
+    df, meta = load_dataframe(path)
+    os.makedirs(outdir, exist_ok=True)
+    rules = rules or {}
+    report = {"input_shape": [int(df.shape[0]), int(df.shape[1])], "actions": []}
+
+    # 1) 哨兵值 → NaN
+    sentinel_columns = rules.get("sentinel_columns") or list(df.columns)
+    for c in sentinel_columns:
+        if c in df.columns and df[c].dtype == object:
+            before = int(df[c].isna().sum())
+            df[c] = df[c].astype(str).str.strip().replace(SENTINELS, np.nan)
+            after = int(df[c].isna().sum())
+            if after > before:
+                report["actions"].append({"action": "sentinel_to_nan", "column": c, "rows": after - before})
+            # 整列可转才转数值；含 'trace'/'<LOD' 等非数值标签时保留原列并如实记录（不静默丢掉）
+            try:
+                df[c] = pd.to_numeric(df[c])
+            except (ValueError, TypeError):
+                n_flag = int((df[c].notna() & pd.to_numeric(df[c], errors="coerce").isna()).sum())
+                if n_flag:
+                    report["actions"].append({"action": "flag_non_numeric", "column": c, "rows": n_flag})
+
+    # 1b) 数值哨兵（如 -999/9999 表示缺失），仅当规则显式指定时应用，避免误伤真值
+    for c, vals in (rules.get("numeric_sentinels") or {}).items():
+        if c not in df.columns or not pd.api.types.is_numeric_dtype(df[c]):
+            continue
+        for s in (vals if isinstance(vals, list) else [vals]):
+            mask = df[c] == s
+            if mask.any():
+                df[c] = df[c].mask(mask)
+                report["actions"].append({"action": "numeric_sentinel_to_nan", "column": c, "value": s, "rows": int(mask.sum())})
+
+    # 2) 缺失处理
+    missing_rule = rules.get("missing") or {}
+    drop_cols = missing_rule.get("drop_columns_if_missing_above", None)
+    if drop_cols is not None:
+        for c in list(df.columns):
+            if df[c].isna().mean() > float(drop_cols):
+                df = df.drop(columns=[c])
+                report["actions"].append({"action": "drop_column", "column": c, "reason": "missing_ratio_too_high"})
+    strategy = missing_rule.get("strategy", "flag_only")  # drop_rows | fill | flag_only
+    fill_cols = missing_rule.get("fill_columns") or {}
+    if strategy == "drop_rows":
+        before = len(df)
+        df = df.dropna(subset=missing_rule.get("subset", None))
+        report["actions"].append({"action": "drop_rows_with_missing", "rows": before - len(df)})
+    elif strategy == "fill":
+        for c, method in fill_cols.items():
+            if c not in df.columns or df[c].isna().sum() == 0:
+                continue
+            before_missing = int(df[c].isna().sum())
+            if method in ("mean", "median"):
+                df[c] = df[c].fillna(df[c].mean() if method == "mean" else df[c].median())
+            elif method == "mode":
+                df[c] = df[c].fillna(df[c].mode().iloc[0] if not df[c].mode().empty else None)
+            elif method in ("ffill", "bfill"):
+                df[c] = df[c].fillna(method=method)
+            report["actions"].append({"action": "fill_missing", "column": c, "method": method, "rows": before_missing})
+    # 缺失标记列（flag_only 或任意策略下都记录，并计入 actions 便于字段级核对）
+    for c in list(df.columns):
+        if df[c].isna().any():
+            df[f"{c}__missing"] = df[c].isna().astype(int)
+            report["actions"].append({"action": "flag_missing", "column": c, "rows": int(df[c].isna().sum())})
+    report["missing_after"] = {str(c): int(df[c].isna().sum()) for c in df.columns if df[c].isna().sum()}
+
+    # 3) 异常值
+    outlier_rule = rules.get("outlier") or {}
+    if outlier_rule:
+        method = outlier_rule.get("method", "iqr")
+        action = outlier_rule.get("action", "flag")  # flag | winsorize | drop
+        cols = outlier_rule.get("columns") or [c for c in df.columns if pd.api.types.is_numeric_dtype(df[c])]
+        k = float(outlier_rule.get("k", 1.5))
+        for c in cols:
+            if c not in df.columns or not pd.api.types.is_numeric_dtype(df[c]):
+                continue
+            if method == "iqr":
+                q1, q3 = df[c].quantile(0.25), df[c].quantile(0.75)
+                lo, hi = q1 - k * (q3 - q1), q3 + k * (q3 - q1)
+            elif method == "zscore":
+                mu, sd = df[c].mean(), df[c].std()
+                lo, hi = mu - k * sd, mu + k * sd
+            elif method == "bounds":
+                lo = float(outlier_rule.get("lower", {}).get(c, -np.inf))
+                hi = float(outlier_rule.get("upper", {}).get(c, np.inf))
+            else:
+                continue
+            mask = (df[c] < lo) | (df[c] > hi)
+            n = int(mask.sum())
+            if n == 0:
+                continue
+            if action == "drop":
+                df = df[~mask]
+                report["actions"].append({"action": "drop_outliers", "column": c, "rows": n, "method": method})
+            elif action == "winsorize":
+                # 缩尾 = 把越界值夹到 lo/hi，而不是置 NaN
+                df.loc[df[c] < lo, c] = lo
+                df.loc[df[c] > hi, c] = hi
+                report["actions"].append({"action": "winsorize", "column": c, "rows": n, "method": method,
+                                          "bounds": [_num(lo), _num(hi)]})
+            else:
+                df[f"{c}__outlier"] = mask.astype(int)
+                report["actions"].append({"action": "flag_outliers", "column": c, "rows": n, "method": method,
+                                          "bounds": [_num(lo), _num(hi)]})
+
+    # 4) 去重
+    dedup_rule = rules.get("deduplicate") or {}
+    if dedup_rule:
+        keys = dedup_rule.get("keys")  # None → 整行
+        keep = dedup_rule.get("keep", "first")
+        before = len(df)
+        if keys:
+            df = df.drop_duplicates(subset=keys, keep=keep)
+        else:
+            df = df.drop_duplicates(keep=keep)
+        report["actions"].append({"action": "deduplicate", "keys": keys, "rows": before - len(df)})
+
+    # 5) 单位/类型转换
+    convert_rule = rules.get("convert") or {}
+    for c, spec in convert_rule.items():
+        if c not in df.columns:
+            continue
+        factor = spec.get("factor")
+        if factor:
+            df[c] = pd.to_numeric(df[c], errors="coerce") * float(factor)
+            report["actions"].append({"action": "convert_unit", "column": c, "factor": factor})
+        target = spec.get("to_type")
+        if target == "datetime":
+            df[c] = pd.to_datetime(df[c], errors="coerce")
+            report["actions"].append({"action": "convert_type", "column": c, "to": "datetime"})
+        elif target == "numeric":
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+            report["actions"].append({"action": "convert_type", "column": c, "to": "numeric"})
+
+    report["output_shape"] = [int(df.shape[0]), int(df.shape[1])]
+    report["output_columns"] = [str(c) for c in df.columns]
+    out_csv = os.path.join(outdir, "cleaned.csv")
+    df.to_csv(out_csv, index=False)
+    with open(os.path.join(outdir, "clean_report.json"), "w", encoding="utf-8") as f:
+        json.dump(report, f, ensure_ascii=False, indent=2, default=_json_safe)
+    return out_csv, report
+
+
+# ---------------------------------------------------------------------------
+# stats
+# ---------------------------------------------------------------------------
+
+def _describe_col(s):
+    out = {
+        "n": int(s.notna().sum()),
+        "n_missing": int(s.isna().sum()),
+        "mean": _num(s.mean()) if pd.api.types.is_numeric_dtype(s) else None,
+        "std": _num(s.std(ddof=1)) if pd.api.types.is_numeric_dtype(s) else None,
+        "median": _num(s.median()) if pd.api.types.is_numeric_dtype(s) else None,
+        "min": _num(s.min()) if pd.api.types.is_numeric_dtype(s) else None,
+        "max": _num(s.max()) if pd.api.types.is_numeric_dtype(s) else None,
+        "q1": _num(s.quantile(0.25)) if pd.api.types.is_numeric_dtype(s) else None,
+        "q3": _num(s.quantile(0.75)) if pd.api.types.is_numeric_dtype(s) else None,
+    }
+    if pd.api.types.is_numeric_dtype(s):
+        x = s.dropna()
+        if len(x) >= 3:
+            out["skewness"] = _num(float(sps.skew(x)))
+            out["kurtosis"] = _num(float(sps.kurtosis(x)))
+        if len(x) >= 3 and len(x) <= 5000:
+            out["shapiro_w"], out["shapiro_p"] = _num(float(sps.shapiro(x)[0])), _num(float(sps.shapiro(x)[1]))
+    return out
+
+
+def _normality(x):
+    x = x.dropna()
+    if len(x) < 3:
+        return {"test": "shapiro", "w": None, "p": None, "normal": None, "note": "样本量不足"}
+    if x.nunique() <= 1:
+        return {"test": "shapiro", "w": None, "p": None, "normal": None, "note": "常量列，无法判断正态性"}
+    w, p = sps.shapiro(x) if len(x) <= 5000 else (None, None)
+    if w is None:
+        stat, p = sps.normaltest(x)
+        return {"test": "normaltest", "stat": _num(float(stat)), "p": _num(float(p)), "normal": bool(p > 0.05)}
+    return {"test": "shapiro", "w": _num(float(w)), "p": _num(float(p)), "normal": bool(p > 0.05)}
+
+
+def _cohens_d(a, b):
+    a, b = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
+    na, nb = len(a), len(b)
+    sp = np.sqrt(((na - 1) * a.var(ddof=1) + (nb - 1) * b.var(ddof=1)) / (na + nb - 2))
+    return float((a.mean() - b.mean()) / sp) if sp > 0 else None
+
+
+def _cohens_d_ci(d, n1, n2, alpha=0.05):
+    """Cohen's d 的近似置信区间（Hedges & Olkin）。"""
+    n1, n2 = float(n1), float(n2)
+    se = np.sqrt((n1 + n2) / (n1 * n2) + d ** 2 / (2 * (n1 + n2)))
+    z = sps.norm.ppf(1 - alpha / 2)
+    return {"d": _num(float(d)), "ci_low": _num(float(d - z * se)), "ci_high": _num(float(d + z * se)), "alpha": alpha}
+
+
+def _rank_biserial_r(u, n1, n2):
+    """Mann-Whitney U 的 rank-biserial 相关：r = 1 - 2U/(n1*n2)。"""
+    denom = float(n1) * float(n2)
+    return float(1 - 2 * u / denom) if denom else None
+
+
+def _eta2_from_f(f, df_effect, df_err):
+    return float((f * df_effect) / (f * df_effect + df_err)) if (f * df_effect + df_err) != 0 else None
+
+
+def _cramers_v(chi2, n, k):
+    """Cramér's V：分类关联强度。k = min(行数, 列数)。"""
+    denom = float(n) * float(k - 1)
+    return float(np.sqrt(chi2 / denom)) if denom > 0 else None
+
+
+def _bh_correct(pvals):
+    """Benjamini-Hochberg FDR 校正，返回校正后 p 值列表（与输入同序）。"""
+    pvals = list(pvals)
+    n = len(pvals)
+    order = np.argsort(pvals)
+    adj = np.ones(n)
+    prev = 1.0
+    for rank in range(n, 0, -1):
+        i = order[rank - 1]
+        adj[i] = min(prev, pvals[i] * n / rank)
+        prev = adj[i]
+    return [float(x) for x in adj]
+
+
+def compare_two(a, b, paired=False, alpha=0.05):
+    a = pd.Series(a).dropna().astype(float)
+    b = pd.Series(b).dropna().astype(float)
+    out = {"paired": bool(paired), "n_a": int(len(a)), "n_b": int(len(b))}
+    if len(a) < 2 or len(b) < 2:
+        out.update({"error": "样本量不足"})
+        return out
+    if paired:
+        a, b = a.align(b, join="inner")
+        a, b = a.dropna(), b.dropna()
+        out["n"] = int(len(a))
+    norm_a = _normality(a)["normal"]
+    norm_b = _normality(b)["normal"]
+    out["normality_a"] = _normality(a)
+    out["normality_b"] = _normality(b)
+    parametric = norm_a is not False and norm_b is not False and len(a) >= 2 and len(b) >= 2
+    if parametric:
+        if paired:
+            t, p = sps.ttest_rel(a, b)
+            out["method"] = "paired_t_test"
+            d = _cohens_d(a - b, np.zeros_like(a))
+        else:
+            var_p = sps.levene(a, b)[1]
+            out["levene_p"] = _num(float(var_p))
+            if var_p < 0.05:
+                t, p = sps.ttest_ind(a, b, equal_var=False)
+                out["method"] = "welch_t_test"
+            else:
+                t, p = sps.ttest_ind(a, b, equal_var=True)
+                out["method"] = "independent_t_test"
+            d = _cohens_d(a, b)
+        df_free = int(len(a) + len(b) - 2) if not paired else int(len(a) - 1)
+        ci = _mean_ci(a.mean() - b.mean(), np.sqrt(a.var(ddof=1) / len(a) + b.var(ddof=1) / len(b)), df_free, alpha)
+        out.update({"t": _num(float(t)), "df": df_free, "p": _num(float(p)), "cohens_d": _num(d), "ci_mean_diff": ci})
+        if not paired and d is not None:
+            out["cohens_d_ci"] = _cohens_d_ci(d, len(a), len(b), alpha)
+    else:
+        if paired:
+            stat, p = sps.wilcoxon(a, b)
+            out["method"] = "wilcoxon_signed_rank"
+        else:
+            stat, p = sps.mannwhitneyu(a, b, alternative="two-sided")
+            out["method"] = "mann_whitney_u"
+        out.update({"statistic": _num(float(stat)), "p": _num(float(p))})
+        if not paired:
+            out["rank_biserial_r"] = _num(_rank_biserial_r(stat, len(a), len(b)))
+    out["significant"] = bool(p < alpha)
+    return out
+
+
+def _mean_ci(m, se, df, alpha=0.05):
+    t = sps.t.ppf(1 - alpha / 2, df)
+    return {"mean_diff": _num(float(m)), "ci_low": _num(float(m - t * se)), "ci_high": _num(float(m + t * se)), "alpha": alpha}
+
+
+def compare_multi(groups, alpha=0.05):
+    groups = {k: pd.Series(v).dropna().astype(float) for k, v in groups.items() if len(pd.Series(v).dropna()) >= 2}
+    out = {"groups": {k: int(len(v)) for k, v in groups.items()}}
+    if len(groups) < 2:
+        out["error"] = "分组不足"
+        return out
+    arrs = list(groups.values())
+    all_normal = all(_normality(a)["normal"] is not False for a in arrs)
+    var_p = sps.levene(*arrs)[1] if len(arrs) > 1 else None
+    if all_normal:
+        f, p = sps.f_oneway(*arrs)
+        out["method"] = "one_way_anova"
+        out.update({"f": _num(float(f)), "p": _num(float(p)), "levene_p": _num(float(var_p)) if var_p is not None else None})
+        out["eta_squared"] = _eta2_from_f(float(f), len(arrs) - 1, sum(len(a) for a in arrs) - len(arrs))
+    else:
+        h, p = sps.kruskal(*arrs)
+        out["method"] = "kruskal_wallis"
+        out.update({"h": _num(float(h)), "p": _num(float(p))})
+    out["significant"] = bool(p < alpha)
+
+    # 事后两两比较（仅当组数>2 且总体显著或需要时），含多重比较校正
+    keys = list(groups.keys())
+    if len(keys) > 2:
+        pair_rows = []
+        raw_p = []
+        for i in range(len(keys)):
+            for j in range(i + 1, len(keys)):
+                sub = compare_two(groups[keys[i]], groups[keys[j]], paired=False, alpha=alpha)
+                pair_rows.append({"a": keys[i], "b": keys[j], "p": sub.get("p"), "method": sub.get("method")})
+                raw_p.append(sub.get("p") if sub.get("p") is not None else 1.0)
+        if raw_p:
+            bonf = [min(1.0, p * len(raw_p)) for p in raw_p]
+            bh = _bh_correct(raw_p)
+            for k, row in enumerate(pair_rows):
+                row["p_bonferroni"] = _num(bonf[k])
+                row["p_fdr_bh"] = _num(bh[k])
+            out["posthoc_pairs"] = pair_rows
+            out["posthoc_note"] = "p_bonferroni 与 p_fdr_bh 为多重比较校正后 p 值"
+    return out
+
+
+def categorical_association(x, y, alpha=0.05):
+    """两分类变量的关联：卡方/Fisher + Cramér's V。x、y 为分类序列。"""
+    x = pd.Series(x).astype(str).replace("nan", np.nan)
+    y = pd.Series(y).astype(str).replace("nan", np.nan)
+    tab = pd.crosstab(x, y)
+    out = {"table": tab.astype(int).to_dict(), "n": int(tab.values.sum())}
+    if tab.values.sum() < 5:
+        out["error"] = "样本量不足"
+        return out
+    if tab.shape == (2, 2):
+        odds, p = sps.fisher_exact(tab.values)
+        out["method"] = "fisher_exact"
+        out.update({"odds_ratio": _num(float(odds)), "p": _num(float(p))})
+    else:
+        chi2, p, dof, _ = sps.chi2_contingency(tab.values, correction=True)
+        out["method"] = "chi_square"
+        out.update({"chi2": _num(float(chi2)), "dof": int(dof), "p": _num(float(p)),
+                    "cramers_v": _cramers_v(chi2, tab.values.sum(), min(tab.shape))})
+    out["significant"] = bool(p < alpha)
+    return out
+
+
+def correlate(x, y, method="auto", alpha=0.05):
+    x = pd.Series(x).dropna().astype(float)
+    y = pd.Series(y).dropna().astype(float)
+    x, y = x.align(y, join="inner")
+    out = {"n": int(len(x))}
+    if len(x) < 3:
+        out["error"] = "样本量不足"
+        return out
+    if x.nunique() <= 1 or y.nunique() <= 1:
+        out.update({"error": "变量为常量，相关系数未定义", "r": None, "p": None, "significant": None})
+        return out
+    normal = _normality(x)["normal"] is not False and _normality(y)["normal"] is not False
+    if method == "spearman" or (method == "auto" and not normal):
+        r, p = sps.spearmanr(x, y)
+        out["method"] = "spearman"
+    else:
+        r, p = sps.pearsonr(x, y)
+        out["method"] = "pearson"
+    out.update({"r": _num(float(r)), "p": _num(float(p)), "significant": bool(p < alpha)})
+    return out
+
+
+def stats(path, plan, outdir):
+    df, meta = load_dataframe(path)
+    os.makedirs(outdir, exist_ok=True)
+    plan = plan or {}
+    result = {"path": meta["path"], "kind": meta["kind"]}
+
+    # 描述统计
+    desc_cols = plan.get("describe_columns") or [c for c in df.columns if pd.api.types.is_numeric_dtype(df[c])]
+    result["descriptive"] = {str(c): _describe_col(df[c]) for c in desc_cols if c in df.columns}
+
+    # 组间比较
+    if plan.get("compare"):
+        cmp = plan["compare"]
+        col = cmp.get("column")
+        group_col = cmp.get("group_column")
+        paired = bool(cmp.get("paired", False))
+        groups = cmp.get("groups")
+        if groups and col:
+            result["comparison"] = compare_two(df.loc[df[group_col] == groups[0], col], df.loc[df[group_col] == groups[1], col], paired=paired)
+        elif col and group_col:
+            gvals = [g for g in df[group_col].dropna().unique()]
+            if len(gvals) == 2:
+                result["comparison"] = compare_two(df.loc[df[group_col] == gvals[0], col], df.loc[df[group_col] == gvals[1], col], paired=paired)
+            else:
+                result["comparison"] = compare_multi({str(g): df.loc[df[group_col] == g, col] for g in gvals})
+
+    # 相关
+    if plan.get("correlate"):
+        cr = plan["correlate"]
+        result["correlation"] = correlate(df[cr["x"]], df[cr["y"]], method=cr.get("method", "auto"))
+
+    # 分类关联
+    if plan.get("categorical"):
+        ct = plan["categorical"]
+        result["categorical_association"] = categorical_association(df[ct["x"]], df[ct["y"]])
+
+    with open(os.path.join(outdir, "stats.json"), "w", encoding="utf-8") as f:
+        json.dump(result, f, ensure_ascii=False, indent=2, default=_json_safe)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# plot
+# ---------------------------------------------------------------------------
+
+COLORS = ["#1f77b4", "#d62728", "#2ca02c", "#9467bd", "#8c564b", "#e377c2", "#7f7f7f", "#bcbd22"]
+
+
+def _errbar_style(df, plan):
+    """返回误差线类型与计算列。"""
+    return plan.get("error_bar", "sd")  # sd | sem | ci95 | none
+
+
+def plot(path, plan, outdir):
+    df, meta = load_dataframe(path)
+    os.makedirs(outdir, exist_ok=True)
+    plan = plan or {}
+    kind = plan.get("kind", "auto")
+    x = plan.get("x")
+    y = plan.get("y")
+    group = plan.get("group")
+    logy = bool(plan.get("log_y", False))
+    logx = bool(plan.get("log_x", False))
+    err = plan.get("error_bar", "none")
+
+    # 自动选图
+    if kind == "auto":
+        if x is None and y is None:
+            raise ValueError("plot 需要指定 x/y 或 kind")
+        xd = df[x].dtype if x else None
+        yd = df[y].dtype if y else None
+        x_cat = x is not None and (pd.api.types.is_object_dtype(df[x]) or pd.api.types.is_categorical_dtype(df[x]) or df[x].nunique() < 10)
+        y_cat = y is not None and (pd.api.types.is_object_dtype(df[y]) or df[y].nunique() < 10)
+        if group:
+            kind = "bar" if x_cat else "line"
+        elif x is not None and y is not None:
+            kind = "bar" if (x_cat and not y_cat) else ("scatter" if (not x_cat and not y_cat) else "box")
+        else:
+            kind = "hist" if y else "bar"
+
+    fig, ax = plt.subplots(figsize=(6.5, 4.5))
+    caption_parts = []
+
+    if kind == "bar":
+        sub = df[[x, y, group]].dropna() if group else df[[x, y]].dropna()
+        if group:
+            piv = sub.pivot_table(index=x, columns=group, values=y, aggfunc="mean")
+            # 分组柱也要误差线（sd/sem/ci95），按 (x, group) 组合逐格计算
+            yerr = None
+            if err != "none":
+                g = sub.groupby([x, group])[y]
+                if err == "sd":
+                    ev = g.std(ddof=1)
+                elif err == "sem":
+                    ev = g.sem()
+                elif err == "ci95":
+                    cnt = g.count()
+                    ev = sps.t.ppf(0.975, (cnt - 1).clip(lower=1)) * g.sem()
+                else:
+                    ev = None
+                if ev is not None:
+                    yerr = ev.unstack().reindex(index=piv.index, columns=piv.columns)
+            piv.plot(kind="bar", ax=ax, yerr=yerr, capsize=3, color=COLORS[:len(piv.columns)])
+            eb = f"±{err.upper()}" if err not in ("none", None) else ""
+            caption_parts.append(f"mean{eb} {y} by {x} grouped by {group}")
+        else:
+            agg = sub.groupby(x)[y].agg(["mean", "std", "sem", "count"])
+            if err == "sd":
+                yerr = agg["std"]
+            elif err == "sem":
+                yerr = agg["sem"]
+            elif err == "ci95":
+                df_ = (agg["count"] - 1).clip(lower=1)
+                yerr = sps.t.ppf(0.975, df_) * agg["sem"]
+            else:
+                yerr = None
+            agg["mean"].plot(kind="bar", ax=ax, yerr=yerr, capsize=3, color=COLORS[0])
+            caption_parts.append(f"bar: mean±{err.upper() if err != 'none' else 'no error'} {y} by {x}, n per group from data")
+        ax.set_ylabel(str(y))
+    elif kind == "scatter":
+        sub = df[[x, y, group]].dropna() if group else df[[x, y]].dropna()
+        if group:
+            for i, g in enumerate(sub[group].unique()):
+                gg = sub[sub[group] == g]
+                ax.scatter(gg[x], gg[y], label=str(g), color=COLORS[i % len(COLORS)], s=20)
+            ax.legend()
+            caption_parts.append(f"scatter {y} vs {x} by {group}")
+        else:
+            ax.scatter(sub[x], sub[y], color=COLORS[0], s=20)
+            caption_parts.append(f"scatter {y} vs {x}, n={len(sub)}")
+    elif kind == "box":
+        if group:
+            cats = df[group].dropna().unique()
+            data = [df.loc[df[group] == c, y].dropna() for c in cats]
+            ax.boxplot(data, tick_labels=[str(c) for c in cats])
+            caption_parts.append(f"boxplot {y} by {group}")
+        else:
+            ax.boxplot(df[y].dropna())
+            caption_parts.append(f"boxplot {y}")
+    elif kind == "line":
+        sub = df[[x, y]].dropna().sort_values(x)
+        ax.plot(sub[x], sub[y], color=COLORS[0])
+        caption_parts.append(f"line {y} vs {x}")
+    elif kind == "hist":
+        ax.hist(df[y].dropna(), bins=plan.get("bins", 20), color=COLORS[0], edgecolor="white")
+        caption_parts.append(f"histogram of {y}")
+    else:
+        raise ValueError(f"unsupported kind: {kind}")
+
+    if logy:
+        ax.set_yscale("log")
+        caption_parts.append("y-axis log scale")
+    if logx:
+        ax.set_xscale("log")
+        caption_parts.append("x-axis log scale")
+    ax.set_xlabel(str(x) if x else "")
+    ax.set_ylabel(str(y) if y else "")
+    ax.set_title(plan.get("title", ""))
+    ax.grid(True, alpha=0.3)
+    fig.tight_layout()
+
+    svg = os.path.join(outdir, "figure.svg")
+    png = os.path.join(outdir, "figure.png")
+    pdf = os.path.join(outdir, "figure.pdf")
+    fig.savefig(svg, format="svg")
+    fig.savefig(png, dpi=300)
+    try:
+        fig.savefig(pdf, format="pdf")
+    except Exception:
+        pdf = None
+    plt.close(fig)
+
+    n = int(df.dropna().shape[0])
+    caption = "; ".join(caption_parts) + f"; n={n}"
+    with open(os.path.join(outdir, "caption.txt"), "w", encoding="utf-8") as f:
+        f.write(caption + "\n")
+    return {"kind": kind, "caption": caption, "svg": svg, "png": png, "pdf": pdf, "cjk_font": _CJK_FONT}
+
+
+# ---------------------------------------------------------------------------
+# pipeline（D4 多步骤编排）
+# ---------------------------------------------------------------------------
+
+def pipeline(data_path, config, outdir):
+    """导入→清洗→统计→出图→报告 串行执行，保存每步中间产物与统一报告。"""
+    os.makedirs(outdir, exist_ok=True)
+    result = {"input": os.path.abspath(data_path), "steps": []}
+
+    info, _ = inspect(data_path)
+    result["inspect"] = info
+    result["steps"].append("inspect")
+
+    data_for_next = data_path
+    if config.get("clean_rules"):
+        clean_out = os.path.join(outdir, "clean")
+        cleaned_csv, clean_report = clean(data_path, config["clean_rules"], clean_out)
+        result["clean_report"] = clean_report
+        result["cleaned_csv"] = cleaned_csv
+        result["steps"].append("clean")
+        data_for_next = cleaned_csv
+
+    if config.get("stats_plan"):
+        stats_out = os.path.join(outdir, "stats")
+        result["stats"] = stats(data_for_next, config["stats_plan"], stats_out)
+        result["steps"].append("stats")
+
+    if config.get("plot_plan"):
+        plot_out = os.path.join(outdir, "plot")
+        result["plot"] = plot(data_for_next, config["plot_plan"], plot_out)
+        result["steps"].append("plot")
+
+    result["outputs_dir"] = os.path.abspath(outdir)
+    with open(os.path.join(outdir, "pipeline_report.json"), "w", encoding="utf-8") as f:
+        json.dump(result, f, ensure_ascii=False, indent=2, default=_json_safe)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def _load_json_file(p):
+    """规则/计划/配置：优先按文件路径读；否则若为内联 JSON 则解析；路径不存在则报错，不静默跑空规则。"""
+    if not p:
+        return {}
+    if os.path.exists(p):
+        with open(p, encoding="utf-8") as f:
+            return json.load(f)
+    s = str(p).strip()
+    if s[:1] in ("{", "["):
+        try:
+            return json.loads(s)
+        except Exception:
+            pass
+    raise FileNotFoundError(f"规则/计划/配置文件不存在，也不是内联 JSON: {str(p)[:100]}")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="科研数据分析共享底座")
+    sub = ap.add_subparsers(dest="cmd")
+
+    p = sub.add_parser("inspect"); p.add_argument("path")
+    p = sub.add_parser("clean"); p.add_argument("path"); p.add_argument("rules", nargs="?"); p.add_argument("outdir")
+    p = sub.add_parser("stats"); p.add_argument("path"); p.add_argument("plan", nargs="?"); p.add_argument("outdir")
+    p = sub.add_parser("plot"); p.add_argument("path"); p.add_argument("plan", nargs="?"); p.add_argument("outdir")
+    p = sub.add_parser("pipeline"); p.add_argument("path"); p.add_argument("config", nargs="?"); p.add_argument("outdir")
+    ap.add_argument("--self-test", action="store_true")
+
+    args = ap.parse_args(argv)
+    if args.self_test:
+        return self_test()
+    if args.cmd == "inspect":
+        info, _ = inspect(args.path)
+        print(json.dumps(info, ensure_ascii=False, indent=2, default=_json_safe))
+        return 0
+    if args.cmd == "clean":
+        rules = _load_json_file(args.rules)
+        out, report = clean(args.path, rules, args.outdir)
+        print(json.dumps(report, ensure_ascii=False, indent=2, default=_json_safe))
+        return 0
+    if args.cmd == "stats":
+        plan = _load_json_file(args.plan)
+        res = stats(args.path, plan, args.outdir)
+        print(json.dumps(res, ensure_ascii=False, indent=2, default=_json_safe))
+        return 0
+    if args.cmd == "plot":
+        plan = _load_json_file(args.plan)
+        res = plot(args.path, plan, args.outdir)
+        print(json.dumps(res, ensure_ascii=False, indent=2, default=_json_safe))
+        return 0
+    if args.cmd == "pipeline":
+        config = _load_json_file(args.config)
+        res = pipeline(args.path, config, args.outdir)
+        print(json.dumps(res, ensure_ascii=False, indent=2, default=_json_safe))
+        return 0
+    ap.print_help()
+    return 1
+
+
+def self_test():
+    import tempfile
+    d = tempfile.mkdtemp(prefix="scidata_")
+    # 造一个带缺失/异常/重复/分组的数据集
+    np.random.seed(0)
+    n = 60
+    g = ["A"] * 30 + ["B"] * 30
+    v = list(np.random.normal(10, 2, 30)) + list(np.random.normal(12, 2, 30))
+    v[0] = np.nan
+    v[1] = 999.0
+    df = pd.DataFrame({"group": g, "value": v})
+    # 加一行完全重复
+    df = pd.concat([df, df.iloc[[2]]], ignore_index=True)
+    csv = os.path.join(d, "data.csv")
+    df.to_csv(csv, index=False)
+
+    info, _ = inspect(csv)
+    assert info["shape"][0] == 61
+
+    rules = {"sentinel_columns": ["value"], "outlier": {"method": "iqr", "action": "winsorize", "columns": ["value"]}, "deduplicate": {}}
+    outdir = os.path.join(d, "clean")
+    _, rep = clean(csv, rules, outdir)
+    assert os.path.exists(os.path.join(outdir, "cleaned.csv"))
+
+    plan = {"describe_columns": ["value"], "compare": {"column": "value", "group_column": "group"}}
+    res = stats(csv, plan, os.path.join(d, "stats"))
+    assert "comparison" in res and res["comparison"]["method"] in ("independent_t_test", "welch_t_test", "mann_whitney_u")
+
+    pplan = {"kind": "box", "y": "value", "group": "group", "error_bar": "sd"}
+    pr = plot(csv, pplan, os.path.join(d, "plot"))
+    assert os.path.exists(pr["svg"]) and os.path.exists(pr["png"]) and os.path.exists(os.path.join(d, "plot", "caption.txt"))
+
+    # —— 红蓝对抗回归：zscore+winsorize 必须缩尾，不能置 NaN ——
+    zdf = pd.DataFrame({"v": [10.0] * 18 + [50.0, 60.0]})
+    zcsv = os.path.join(d, "zscore.csv")
+    zdf.to_csv(zcsv, index=False)
+    _, zrep = clean(zcsv, {"outlier": {"method": "zscore", "action": "winsorize", "columns": ["v"], "k": 2.5}},
+                    os.path.join(d, "zclean"))
+    zout = pd.read_csv(os.path.join(d, "zclean", "cleaned.csv"))
+    assert zout["v"].isna().sum() == 0, "zscore+winsorize 不应产生 NaN"
+    assert zout["v"].max() < 50.0, "异常值 50/60 应被缩尾到上限以内"
+
+    # —— 红蓝对抗回归：空表/空文件不崩溃 ——
+    empty_csv = os.path.join(d, "empty.csv")
+    open(empty_csv, "w").write("")
+    _, erep = clean(empty_csv, {}, os.path.join(d, "eclean"))
+    assert os.path.exists(os.path.join(d, "eclean", "cleaned.csv"))
+
+    # —— 红蓝对抗回归：含 'trace' 等非数值标签不静默丢，且如实 flag ——
+    mdf = pd.DataFrame({"v": ["1.5", "2.3", "NA", "trace", "4.0"]})
+    mcsv = os.path.join(d, "mixed.csv")
+    mdf.to_csv(mcsv, index=False)
+    _, mrep = clean(mcsv, {}, os.path.join(d, "mclean"))
+    acts = [a["action"] for a in mrep["actions"]]
+    assert "flag_non_numeric" in acts, "含非数值标签应 flag，而非静默丢"
+
+    print("SELF_TEST PASS")
+    print(json.dumps(res["comparison"], ensure_ascii=False, indent=2, default=_json_safe))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

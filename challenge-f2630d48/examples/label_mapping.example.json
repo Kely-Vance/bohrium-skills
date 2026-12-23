@@ -1,0 +1,8 @@
+{
+  "required_language": "en",
+  "labels": [
+    {"id": "L1", "region": "左上", "expected": "Temperature (°C)", "actual": "Temperature (°C)"},
+    {"id": "L2", "region": "右下", "expected": "pressure (kPa)", "actual": "pressure (kPA)"},
+    {"id": "L3", "region": "图例", "expected": "± SD", "actual": "± SD"}
+  ]
+}

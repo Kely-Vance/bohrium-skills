@@ -566,22 +566,35 @@ def compare_two(a, b, paired=False, alpha=0.05):
     parametric = norm_a is True and norm_b is True
     if parametric:
         if paired:
-            t, p = sps.ttest_rel(a, b)
+            t_res = sps.ttest_rel(a, b)
+            t, p = float(t_res.statistic), float(t_res.pvalue)
             out["method"] = "paired_t_test"
             d = _cohens_d(a - b, np.zeros_like(a))
+            df_free = int(len(a) - 1)
+            # 配对检验的 SE 必须用配对差值的标准差，而不是两组各自的方差
+            se = float((a - b).std(ddof=1) / np.sqrt(len(a)))
+            ci = _mean_ci((a - b).mean(), se, df_free, alpha)
         else:
             var_p = sps.levene(a, b)[1]
             out["levene_p"] = _num(float(var_p))
             if var_p < 0.05:
-                t, p = sps.ttest_ind(a, b, equal_var=False)
+                t_res = sps.ttest_ind(a, b, equal_var=False)
+                t, p = float(t_res.statistic), float(t_res.pvalue)
                 out["method"] = "welch_t_test"
+                # Welch 自由度用 Welch–Satterthwaite，不是 n1+n2-2
+                df_free = float(t_res.df)
+                se = float(np.sqrt(a.var(ddof=1) / len(a) + b.var(ddof=1) / len(b)))
             else:
-                t, p = sps.ttest_ind(a, b, equal_var=True)
+                t_res = sps.ttest_ind(a, b, equal_var=True)
+                t, p = float(t_res.statistic), float(t_res.pvalue)
                 out["method"] = "independent_t_test"
+                df_free = int(len(a) + len(b) - 2)
+                # 等方差 t 检验用合并标准差（pooled SE）
+                sp = float(np.sqrt(((len(a) - 1) * a.var(ddof=1) + (len(b) - 1) * b.var(ddof=1)) / (len(a) + len(b) - 2)))
+                se = sp * np.sqrt(1 / len(a) + 1 / len(b))
             d = _cohens_d(a, b)
-        df_free = int(len(a) + len(b) - 2) if not paired else int(len(a) - 1)
-        ci = _mean_ci(a.mean() - b.mean(), np.sqrt(a.var(ddof=1) / len(a) + b.var(ddof=1) / len(b)), df_free, alpha)
-        out.update({"t": _num(float(t)), "df": df_free, "p": _num(float(p)), "cohens_d": _num(d), "ci_mean_diff": ci})
+            ci = _mean_ci(a.mean() - b.mean(), se, df_free, alpha)
+        out.update({"t": _num(float(t)), "df": _num(float(df_free)), "p": _num(float(p)), "cohens_d": _num(d), "ci_mean_diff": ci})
         if not paired and d is not None:
             out["cohens_d_ci"] = _cohens_d_ci(d, len(a), len(b), alpha)
     else:
@@ -620,7 +633,7 @@ def compare_multi(groups, alpha=0.05):
         f, p = sps.f_oneway(*arrs)
         out["method"] = "one_way_anova"
         out.update({"f": _num(float(f)), "p": _num(float(p)), "levene_p": _num(float(var_p)) if var_p is not None else None})
-        out["eta_squared"] = _eta2_from_f(float(f), len(arrs) - 1, sum(len(a) for a in arrs) - len(arrs))
+        out["eta_squared"] = _num(_eta2_from_f(float(f), len(arrs) - 1, sum(len(a) for a in arrs) - len(arrs)))
     else:
         h, p = sps.kruskal(*arrs)
         out["method"] = "kruskal_wallis"
@@ -665,7 +678,7 @@ def categorical_association(x, y, alpha=0.05):
         chi2, p, dof, _ = sps.chi2_contingency(tab.values, correction=True)
         out["method"] = "chi_square"
         out.update({"chi2": _num(float(chi2)), "dof": int(dof), "p": _num(float(p)),
-                    "cramers_v": _cramers_v(chi2, tab.values.sum(), min(tab.shape))})
+                    "cramers_v": _num(_cramers_v(chi2, tab.values.sum(), min(tab.shape)))})
     out["significant"] = bool(p < alpha)
     return out
 
@@ -770,6 +783,60 @@ def _errbar_style(df, plan):
     return plan.get("error_bar", "sd")  # sd | sem | ci95 | none
 
 
+def _sig_stars(p):
+    """把 p 值映射为显著性星号（ns / * / ** / ***）。"""
+    if p is None:
+        return ""
+    if p < 0.001:
+        return "***"
+    if p < 0.01:
+        return "**"
+    if p < 0.05:
+        return "*"
+    return "ns"
+
+
+def _annotate_bar_significance(ax, df, x, y, alpha=0.05):
+    """无 group 的柱状图：组数 2–4 时自动做两两/事后比较并在柱上方标注显著性。
+
+    返回 (caption片段, 显著性明细列表)；检验全部复用 compare_two/compare_multi，
+    与 stats 口径一致，不另写一套计算。
+    """
+    cats = df[x].astype(str).unique()
+    if not (2 <= len(cats) <= 4) or not pd.api.types.is_numeric_dtype(df[y]):
+        return None, []
+    groups = {c: df.loc[df[x].astype(str) == c, y].dropna().values for c in cats}
+    if any(len(v) < 2 for v in groups.values()):
+        return None, []
+    means = [np.mean(groups[c]) for c in cats]
+    ymax = max(means)
+    top, bottom = ax.get_ylim()
+    yspan = (top - bottom) if top > bottom else max(1.0, ymax)
+    details = []
+    if len(cats) == 2:
+        r = compare_two(groups[cats[0]], groups[cats[1]], alpha=alpha)
+        p = r.get("p")
+        stars = _sig_stars(p)
+        ybar = ymax + 0.10 * yspan
+        ax.plot([0, 0, 1, 1], [ybar, ybar + 0.03 * yspan, ybar + 0.03 * yspan, ybar], lw=1.0, color="black")
+        ax.text(0.5, ybar + 0.05 * yspan, stars, ha="center", va="bottom", fontsize=10)
+        details.append({"comparison": f"{cats[0]} vs {cats[1]}", "method": r.get("method"), "p": p, "significance": stars})
+    else:
+        r = compare_multi({c: groups[c] for c in cats}, alpha=alpha)
+        ref = cats[0]
+        for j, c in enumerate(cats[1:], start=1):
+            pr = compare_two(groups[ref], groups[c], alpha=alpha)
+            p = pr.get("p")
+            stars = _sig_stars(p)
+            ybar = max(means[0], means[j]) + 0.10 * yspan + 0.16 * yspan * (j - 1)
+            ax.plot([0, 0, j, j], [ybar, ybar + 0.03 * yspan, ybar + 0.03 * yspan, ybar], lw=1.0, color="black")
+            ax.text(j / 2, ybar + 0.05 * yspan, stars, ha="center", va="bottom", fontsize=10)
+            details.append({"comparison": f"{ref} vs {c}", "method": pr.get("method"), "p": p, "significance": stars})
+    ax.set_ylim(top=ymax + 0.55 * yspan)
+    cap = "significance: " + "; ".join(f"{d['comparison']} {d['significance']}" for d in details)
+    return cap, details
+
+
 def plot(path, plan, outdir):
     df, meta = load_dataframe(path)
     os.makedirs(outdir, exist_ok=True)
@@ -846,6 +913,11 @@ def plot(path, plan, outdir):
                 yerr = None
             agg["mean"].plot(kind="bar", ax=ax, yerr=yerr, capsize=3, color=COLORS[0])
             caption_parts.append(f"bar: mean±{err.upper() if err != 'none' else 'no error'} {y} by {x}, n per group from data")
+            # 显著性标注：无 group 的柱状图、组数 2–4、y 数值时自动标注（sig_annotate:false 关闭）
+            if plan.get("sig_annotate", True):
+                sig_cap, _ = _annotate_bar_significance(ax, sub, x, y)
+                if sig_cap:
+                    caption_parts.append(sig_cap)
         ax.set_ylabel(str(y))
     elif kind == "scatter":
         sub = df[[x, y, group]].dropna() if group else df[[x, y]].dropna()
@@ -1127,6 +1199,44 @@ def self_test():
     # —— 红蓝对抗回归：describe_columns 引用缺失列要如实报告 ——
     sres = stats(ccsv, {"describe_columns": ["不存在列", "xcat"]}, os.path.join(d, "sm"))
     assert sres.get("descriptive_missing_columns") == ["不存在列"], "describe 缺失列应如实列出"
+
+    # —— 红蓝对抗回归：Welch 自由度用 Welch–Satterthwaite，不是 n1+n2-2 ——
+    np.random.seed(11)
+    wa = np.random.normal(10, 2, 30); wb = np.random.normal(12, 8, 30)
+    wr = compare_two(wa, wb)
+    import scipy.stats as _st
+    assert wr.get("method") == "welch_t_test" and abs(float(wr["df"]) - float(_st.ttest_ind(wa, wb, equal_var=False).df)) < 0.5, \
+        "Welch 自由度应等于 Welch–Satterthwaite"
+
+    # —— 红蓝对抗回归：配对检验 CI 用配对差值 SE ——
+    np.random.seed(12)
+    px = np.random.normal(10, 2, 20); py = px + np.random.normal(1, 1, 20)
+    pr = compare_two(px, py, paired=True)
+    pdiff = px - py
+    pse = pdiff.std(ddof=1) / np.sqrt(len(pdiff))
+    ptc = _st.t.ppf(0.975, len(pdiff) - 1)
+    p_lo, p_hi = pdiff.mean() - ptc * pse, pdiff.mean() + ptc * pse
+    assert abs(float(pr["ci_mean_diff"]["ci_low"]) - p_lo) < 1e-4 and abs(float(pr["ci_mean_diff"]["ci_high"]) - p_hi) < 1e-4, \
+        "配对检验 CI 应用配对差值标准差"
+
+    # —— 红蓝对抗回归：eta_squared / cramers_v 有效数字口径一致 ——
+    np.random.seed(13)
+    mr = compare_multi({"A": np.random.normal(10, 2, 20), "B": np.random.normal(12, 2, 20), "C": np.random.normal(15, 2, 20)})
+    es = mr.get("eta_squared")
+    assert es is None or len(str(es).split(".")[-1]) <= 6, f"eta_squared 有效数字应≤6位，实际 {es}"
+
+    # —— 红蓝对抗回归：bar 图 2 组自动显著性标注，sig_annotate:false 可关闭 ——
+    np.random.seed(14)
+    sgdf = pd.DataFrame({"g": ["Ctrl"] * 15 + ["Drug"] * 15,
+                         "v": list(np.random.normal(10, 2, 15)) + list(np.random.normal(14, 2, 15))})
+    sgcsv = os.path.join(d, "sig.csv")
+    sgdf.to_csv(sgcsv, index=False)
+    sgr = plot(sgcsv, {"kind": "bar", "x": "g", "y": "v"}, os.path.join(d, "sgo"))
+    sgcap = open(os.path.join(d, "sgo", "caption.txt"), encoding="utf-8").read()
+    assert "significance:" in sgcap, "2 组 bar 应自动标显著性"
+    sgr2 = plot(sgcsv, {"kind": "bar", "x": "g", "y": "v", "sig_annotate": False}, os.path.join(d, "sgoff"))
+    sgcap2 = open(os.path.join(d, "sgoff", "caption.txt"), encoding="utf-8").read()
+    assert "significance:" not in sgcap2, "sig_annotate:false 应关闭显著性标注"
 
     print("SELF_TEST PASS")
     print(json.dumps(res["comparison"], ensure_ascii=False, indent=2, default=_json_safe))

@@ -102,12 +102,20 @@ def _compare_counts(new, orig):
 
 
 def main():
+    if len(sys.argv) < 3:
+        print("用法: check_style.py <config.json> <outdir>", file=sys.stderr)
+        return 2
     cfg_path, outdir = sys.argv[1], sys.argv[2]
     os.makedirs(outdir, exist_ok=True)
     with open(cfg_path, encoding="utf-8") as f:
         cfg = json.load(f)
 
     figures = cfg.get("figures", [])
+    if not isinstance(figures, list):
+        figures = []
+        parse_note = "figures 不是列表，已按空列表处理"
+    else:
+        parse_note = None
     parsed = []
     for fig in figures:
         p = _parse_svg(fig.get("path"))
@@ -133,6 +141,8 @@ def main():
             "n_figures": len(existing),
         },
     }
+    if parse_note:
+        report["parse_note"] = parse_note
     if cfg.get("expected_palette"):
         exp = set(_color_value(c) or c for c in cfg["expected_palette"])
         report["consistency"]["palette_match"] = sorted(exp & common_colors)

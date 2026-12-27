@@ -50,29 +50,51 @@ def _match_item(item, report_actions):
     want = _canon(item.get("action", ""))
     col = item.get("column")
     keys = item.get("keys")
+    factor = item.get("factor")
     for act in report_actions:
         got = str(act.get("action", "")).lower()
         if want != got:
             continue
-        if col is not None:
-            if act.get("column") not in (col, None):
-                continue
+        # column 核对：工单指定列时，报告动作必须作用于同一列（缺失列视为未指明，不匹配）
+        if col is not None and act.get("column") != col:
+            continue
+        # keys 核对：工单指定主键时，报告必须同集合；整行去重(keys=None)与指定主键语义不同，不匹配
         if keys is not None:
-            if act.get("keys") is not None and set(keys) != set(act.get("keys", [])):
+            act_keys = act.get("keys")
+            if act_keys is None or set(keys) != set(act_keys):
+                continue
+        # factor 核对：工单指定换算系数时，报告必须数值一致（浮点容差），防止"换算错量级仍判覆盖"
+        if factor is not None:
+            act_factor = act.get("factor")
+            try:
+                if act_factor is None or abs(float(act_factor) - float(factor)) > 1e-9 * max(1.0, abs(float(factor))):
+                    continue
+            except (TypeError, ValueError):
                 continue
         return act
     return None
 
 
 def main():
+    if len(sys.argv) < 3:
+        print("用法: verify_workorder.py <workorder_items.json> <clean_report.json> [--out DIR]", file=sys.stderr)
+        return 2
     work_path, report_path = sys.argv[1], sys.argv[2]
     outdir = sys.argv[3] if len(sys.argv) > 3 else os.path.dirname(os.path.abspath(report_path))
     os.makedirs(outdir, exist_ok=True)
 
     with open(work_path, encoding="utf-8") as f:
-        work = json.load(f)
+        try:
+            work = json.load(f)
+        except Exception as e:
+            print(json.dumps({"error": f"工单文件无法解析: {type(e).__name__}: {e}"}, ensure_ascii=False))
+            return 1
     with open(report_path, encoding="utf-8") as f:
-        report = json.load(f)
+        try:
+            report = json.load(f)
+        except Exception as e:
+            print(json.dumps({"error": f"清洗报告无法解析: {type(e).__name__}: {e}"}, ensure_ascii=False))
+            return 1
 
     items = work if isinstance(work, list) else work.get("items", [])
     actions = report.get("actions", [])
@@ -103,5 +125,30 @@ def main():
     return 0
 
 
+def self_test():
+    import tempfile
+    d = tempfile.mkdtemp(prefix="vw_")
+    # 红蓝回归：factor 错量级必须 uncovered
+    assert _match_item({"action": "convert_unit", "column": "浓度", "factor": 1000},
+                       [{"action": "convert_unit", "column": "浓度", "factor": 0.001}]) is None, \
+        "factor 错量级应判定 uncovered"
+    # 红蓝回归：factor 一致应 covered
+    assert _match_item({"action": "convert_unit", "column": "浓度", "factor": 1000},
+                       [{"action": "convert_unit", "column": "浓度", "factor": 1000.0}]) is not None, \
+        "factor 一致应 covered"
+    # 红蓝回归：指定主键 vs 整行去重不匹配
+    assert _match_item({"action": "deduplicate", "keys": ["id"]},
+                       [{"action": "deduplicate", "keys": None}]) is None, \
+        "指定主键与整行去重语义不同，应 uncovered"
+    # 红蓝回归：中文别名映射
+    assert _match_item({"action": "去重", "keys": ["id"]},
+                       [{"action": "deduplicate", "keys": ["id"]}]) is not None, \
+        "中文别名应映射并 covered"
+    print("SELF_TEST PASS")
+    return 0
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--self-test":
+        sys.exit(self_test())
     sys.exit(main())

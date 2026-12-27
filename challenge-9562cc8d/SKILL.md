@@ -75,6 +75,7 @@ python3 /skills/weekly-skill/scripts/sci_data.py plot <数据路径> <plan.json>
 - `kind`：hist / bar / box / scatter / line（先按 Step 3 明确指定，别依赖 auto）
 - `x`、`y`、`group`：列名
 - `error_bar`：`sd` / `sem` / `ci95` / `none`（柱状图必须给含义）
+- `sig_annotate`：`true`(默认) / `false`——无 group 柱状图且组数 2–4 时，脚本自动做两组/事后比较并在柱上方标显著性星号（*** p<0.001、** p<0.01、* p<0.05、ns），检验复用 sci_data 的 compare_two/compare_multi 口径，图注写明比较对与星号
 - `log_x` / `log_y`：只有跨数量级时才 true，并注明"对数轴"
 - `title`：简短标题
 脚本产出 `figure.svg`、`figure.png`(300dpi)、`figure.pdf`(字体已内嵌)、`caption.txt`，并返回 `cjk_font`（中文字体是否已加载）。

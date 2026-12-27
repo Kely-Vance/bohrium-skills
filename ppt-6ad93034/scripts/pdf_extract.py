@@ -41,7 +41,14 @@ def _extract_text_pages(pdf):
 
 
 def main():
+    if len(sys.argv) < 3:
+        print("用法: pdf_extract.py <paper.pdf> <outdir>", file=sys.stderr)
+        return 2
     pdf, outdir = sys.argv[1], sys.argv[2]
+    if not os.path.exists(pdf):
+        print(json.dumps({"error": f"PDF 不存在: {pdf}", "pages": 0, "captions": 0, "sections": 0},
+                         ensure_ascii=False))
+        return 1
     os.makedirs(outdir, exist_ok=True)
     text = _extract_text_pages(pdf)
     with open(os.path.join(outdir, "paper.txt"), "w", encoding="utf-8") as f:
@@ -50,8 +57,10 @@ def main():
     pages = text.split("\f")
     captions = []
     sections = []
-    cap_re = re.compile(r"(Fig(?:ure)?\.?\s*\d+[a-zA-Z]?|Table\s*\d+)\b[.:]?\s*(.{0,200})", re.IGNORECASE)
-    sec_re = re.compile(r"^\s*(\d+(?:\.\d+)*\.?\s+[A-Z][A-Za-z -]{2,60})\s*$")
+    # 图注编号兼容：Fig./Figure 1、Fig 4A、Figure S1（补充图）、Table 3
+    cap_re = re.compile(r"((?:Fig(?:ure)?\.?|Table)\s*[Ss]?\d+[a-zA-Z]?)\b[.:]?\s*(.{0,200})", re.IGNORECASE)
+    # 章节标题兼容：英文 "1. Introduction"、中文 "1 引言"、"2.1 实验方法"
+    sec_re = re.compile(r"^\s*(\d+(?:\.\d+)*\.?\s+[\u4e00-\u9fffA-Z][\u4e00-\u9fffA-Za-z -]{1,60})\s*$")
     for i, page in enumerate(pages, 1):
         for m in cap_re.finditer(page):
             kind = "figure" if m.group(1).lower().startswith(("fig",)) else "table"
